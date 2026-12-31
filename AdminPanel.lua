@@ -1,0 +1,1391 @@
+-- AdminPanel (LocalScript)
+-- Put this in StarterPlayer > StarterPlayerScripts.
+-- Glass menu: round button at the top-left opens a centered, resizable window.
+-- Tabs: Logs (command log + chat spy), Relay, Tap, Cmds (ban / unban command words).
+-- Needs BanStore (server) for saving lists and for the Logs feed.
+
+local Players = game:GetService("Players")
+local TextChatService = game:GetService("TextChatService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+
+local lp = Players.LocalPlayer
+
+---------------------------------------------------------------------
+-- SETTINGS
+---------------------------------------------------------------------
+local ADMIN_USER_ID = 1424853412 -- your Roblox user ID
+local IN_PREFIX = "!"            -- what players type
+local OUT_PREFIX = ";"           -- "" = normal command, ";" = silent command
+local SEPARATOR = ", "           -- the game wants commas: fly, james, 50
+local COOLDOWN = 3               -- seconds per player
+local SEND_DELAY = 1.5           -- seconds between messages you send
+local DEBUG = true               -- prints to the console (turn off later)
+local TEST_WITH_OWN_MESSAGES = true -- your own "!" messages work (for testing alone)
+local ALLOW_GROUP_TARGETS = false   -- players can't use a / all / o / others
+
+local BLUR_WORLD = true          -- blurs the 3D world behind the menu (glass look)
+local LOG_MAX = 150              -- lines kept in each log
+local WINDOW_W, WINDOW_H = 440, 290 -- starting size of the menu
+local MIN_W, MIN_H = 330, 240    -- smallest size when you resize it
+
+-- commands players can only use on THEMSELVES
+local SELF_ONLY = {
+	freeze = true,
+}
+
+local MAX_AMOUNT = {
+	hp = 500,
+	speed = 50,
+	jump = 100,
+	fly = 100,
+}
+
+-- starting list of banned command words (edit it live in the Cmds tab)
+local DEFAULT_BANNED = {
+	"delcubes", "glitch", "enlighten", "h",
+	"a", "al", "all", "o", "oth", "other", "others", "everyone", "everybody",
+	"bomb", "mines", "airstrike", "colorless", "mapsize", "maptide",
+	"seatide", "seasize", "explode", "getseed", "launcher", "mapnoise",
+	"missiles", "rocket", "cursed",
+	"11563251", "11999247", "28277486", "88885539", "34398653", "12902404",
+	"83021197", "125013830", "33383241", "90718505", "32356064", "190094159",
+	"74385399", "174752553", "225921650", "95258660", "51757158", "80576952",
+	"110337853", "169602103", "59806354", "73888479", "24396804", "60357972",
+	"178076989", "74385418", "221173389", "16951083", "108875216", "88143093",
+	"14130887", "383608755", "75550907", "98346415", "2620470482", "50454086",
+	"24839406", "93536827", "78026639", "36913594", "62803173", "511931885",
+	"232522034", "95951359", "183704866", "180300142", "181245120", "113299590",
+}
+
+---------------------------------------------------------------------
+if lp.UserId ~= ADMIN_USER_ID then
+	if DEBUG then
+		print("[AdminPanel] not active. Your UserId is", lp.UserId, "but ADMIN_USER_ID is", ADMIN_USER_ID)
+	end
+	return -- everyone else's client does nothing
+end
+
+if DEBUG then
+	print("[AdminPanel] active for", lp.Name)
+end
+
+local general = TextChatService:WaitForChild("TextChannels"):WaitForChild("RBXGeneral")
+
+---------------------------------------------------------------------
+-- STATE
+---------------------------------------------------------------------
+local enabled = true        -- master on/off for players' ! commands
+local bannedUsers = {}      -- [userId] = true, can't use any commands
+local isOpen = false
+local tapOn = false
+local currentTab = "Logs"
+local unread = false
+
+---------------------------------------------------------------------
+-- BANNED COMMAND WORDS
+---------------------------------------------------------------------
+local bannedList = table.clone(DEFAULT_BANNED)
+local BANNED = {}
+
+local function normWord(w)
+	local clean = tostring(w):lower():gsub("[^%w]", "")
+	return clean
+end
+
+local function rebuildSet()
+	BANNED = {}
+	for _, w in bannedList do
+		BANNED[w] = true
+	end
+end
+rebuildSet()
+
+local function addBannedWord(raw)
+	local w = normWord(raw)
+	if w == "" then
+		return false, "Type a command first"
+	end
+	if #w > 30 then
+		return false, "That's too long"
+	end
+	if BANNED[w] then
+		return false, w .. " is already banned"
+	end
+	if #bannedList >= 400 then
+		return false, "The list is full"
+	end
+	table.insert(bannedList, w)
+	BANNED[w] = true
+	return true, w
+end
+
+local function removeBannedWords(set)
+	local keep = {}
+	for _, w in bannedList do
+		if not set[w] then
+			table.insert(keep, w)
+		end
+	end
+	bannedList = keep
+	rebuildSet()
+end
+
+---------------------------------------------------------------------
+-- HELPERS
+---------------------------------------------------------------------
+local function containsBanned(words)
+	for _, word in words do
+		local clean = word:lower():gsub("[^%w]", "")
+		if BANNED[clean] then
+			return true
+		end
+	end
+	return false
+end
+
+-- The game can't read "_" in names, so for those players we send the part
+-- before the underscore (only if it can't be confused with another player).
+local function cmdName(p)
+	local name = p.Name
+	if not name:find("_") then
+		return name
+	end
+
+	local short = name:match("^[^_]+")
+	if not short or #short < 3 then
+		return nil
+	end
+
+	local s = short:lower()
+	for _, other in Players:GetPlayers() do
+		if other ~= p then
+			local n = other.Name:lower()
+			local d = other.DisplayName:lower()
+			if n:sub(1, #s) == s or d:sub(1, #s) == s then
+				return nil
+			end
+		end
+	end
+
+	return short
+end
+
+-- returns the target text to send, or nil if invalid
+local function resolveTarget(sender, word)
+	word = (word or "me"):lower()
+
+	if word == "me" then
+		return cmdName(sender)
+	end
+
+	if word == "a" or word == "all" or word == "o" or word == "others" then
+		if ALLOW_GROUP_TARGETS then
+			return word
+		end
+		return nil
+	end
+
+	for _, p in Players:GetPlayers() do
+		local name = p.Name:lower()
+		local display = p.DisplayName:lower()
+		if name == word or display == word
+			or (#word >= 3 and (name:sub(1, #word) == word or display:sub(1, #word) == word)) then
+			return cmdName(p)
+		end
+	end
+	return nil
+end
+
+-- queue so we never spam chat too fast
+local queue = {}
+local sending = false
+
+local function enqueue(text)
+	table.insert(queue, text)
+	if sending then
+		return
+	end
+	sending = true
+	task.spawn(function()
+		while #queue > 0 do
+			local msg = table.remove(queue, 1)
+			local ok, err = pcall(function()
+				general:SendAsync(msg)
+			end)
+			if DEBUG then
+				print("[AdminPanel] sent:", msg, "| ok:", ok, err or "")
+			end
+			task.wait(SEND_DELAY)
+		end
+		sending = false
+	end)
+end
+
+---------------------------------------------------------------------
+-- PLAYERS' ! COMMANDS
+---------------------------------------------------------------------
+local last = {}
+
+TextChatService.MessageReceived:Connect(function(message)
+	local source = message.TextSource
+	if not source then
+		return -- system message
+	end
+	if source.UserId == lp.UserId and not TEST_WITH_OWN_MESSAGES then
+		return
+	end
+
+	local text = message.Text
+	if text:sub(1, #IN_PREFIX) ~= IN_PREFIX then
+		return
+	end
+
+	local sender = Players:GetPlayerByUserId(source.UserId)
+	if not sender then
+		return
+	end
+
+	if not enabled then
+		return
+	end
+
+	if bannedUsers[sender.UserId] then
+		if DEBUG then
+			print("[AdminPanel] ignored banned player:", sender.Name)
+		end
+		return
+	end
+
+	local args = text:sub(#IN_PREFIX + 1):split(" ")
+	local cmd = (args[1] or ""):lower()
+	if cmd == "" then
+		return
+	end
+
+	if containsBanned(args) then
+		return
+	end
+
+	if last[sender] and os.clock() - last[sender] < COOLDOWN then
+		return
+	end
+	last[sender] = os.clock()
+
+	local target = resolveTarget(sender, args[2])
+	if not target then
+		return
+	end
+
+	if SELF_ONLY[cmd] and target ~= cmdName(sender) then
+		return
+	end
+
+	local out = OUT_PREFIX .. cmd .. SEPARATOR .. target
+
+	local amount = tonumber(args[3])
+	if amount then
+		if MAX_AMOUNT[cmd] then
+			amount = math.min(amount, MAX_AMOUNT[cmd])
+		end
+		out = out .. SEPARATOR .. amount
+	end
+
+	enqueue(out)
+end)
+
+Players.PlayerRemoving:Connect(function(p)
+	last[p] = nil
+end)
+
+---------------------------------------------------------------------
+-- GLASS UI HELPERS
+---------------------------------------------------------------------
+local WHITE = Color3.new(1, 1, 1)
+local C = {
+	tint = Color3.fromRGB(22, 24, 38),
+	accent = Color3.fromRGB(130, 110, 255),
+	green = Color3.fromRGB(60, 190, 100),
+	red = Color3.fromRGB(235, 75, 85),
+	muted = Color3.fromRGB(190, 196, 220),
+}
+
+local function make(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in props do
+		o[k] = v
+	end
+	o.Parent = parent
+	return o
+end
+
+local function round(obj, r)
+	make("UICorner", {CornerRadius = UDim.new(0, r or 10)}, obj)
+end
+
+-- border stroke (Border mode, so text isn't outlined)
+local function stroke(obj, transparency, thickness)
+	make("UIStroke", {
+		Color = WHITE,
+		Transparency = transparency or 0.75,
+		Thickness = thickness or 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, obj)
+end
+
+-- glass button: frosted white by default, or colored if BackgroundColor3 is given
+local function button(props, parent)
+	props.Font = props.Font or Enum.Font.GothamBold
+	props.TextSize = props.TextSize or 13
+	props.TextColor3 = props.TextColor3 or WHITE
+	if props.BackgroundColor3 == nil then
+		props.BackgroundColor3 = WHITE
+		props.BackgroundTransparency = props.BackgroundTransparency or 0.86
+	else
+		props.BackgroundTransparency = props.BackgroundTransparency or 0.2
+	end
+	local b = make("TextButton", props, parent)
+	round(b, 10)
+	stroke(b, 0.8, 1)
+	return b
+end
+
+local function textLabel(props, parent)
+	props.BackgroundTransparency = 1
+	props.Font = props.Font or Enum.Font.Gotham
+	props.TextSize = props.TextSize or 13
+	props.TextColor3 = props.TextColor3 or WHITE
+	props.TextXAlignment = props.TextXAlignment or Enum.TextXAlignment.Left
+	return make("TextLabel", props, parent)
+end
+
+local function textBox(placeholder, props, parent)
+	props.Text = ""
+	props.PlaceholderText = placeholder
+	props.PlaceholderColor3 = C.muted
+	props.ClearTextOnFocus = false
+	props.BackgroundColor3 = WHITE
+	props.BackgroundTransparency = 0.88
+	props.TextColor3 = WHITE
+	props.Font = Enum.Font.Gotham
+	props.TextSize = 14
+	local box = make("TextBox", props, parent)
+	round(box, 10)
+	stroke(box, 0.8, 1)
+	return box
+end
+
+---------------------------------------------------------------------
+-- SCREEN, BLUR, TOP-LEFT BUTTON
+---------------------------------------------------------------------
+local gui = make("ScreenGui", {
+	Name = "AdminPanel",
+	ResetOnSpawn = false,
+	DisplayOrder = 10,
+	IgnoreGuiInset = true,
+}, lp:WaitForChild("PlayerGui"))
+
+local blurEffect = nil
+if BLUR_WORLD then
+	blurEffect = make("BlurEffect", {Name = "AdminPanelBlur", Size = 0}, Lighting)
+end
+
+local function blurTo(size)
+	if blurEffect then
+		TweenService:Create(blurEffect, TweenInfo.new(0.25), {Size = size}):Play()
+	end
+end
+
+local toggleBtn = make("TextButton", {
+	Text = "⚙",
+	Size = UDim2.fromOffset(34, 34),
+	Position = UDim2.fromOffset(3, 50),
+	BackgroundColor3 = C.tint,
+	BackgroundTransparency = 0.3,
+	TextColor3 = WHITE,
+	TextSize = 18,
+	Font = Enum.Font.GothamBold,
+	AutoButtonColor = false,
+	ZIndex = 20,
+}, gui)
+round(toggleBtn, 17)
+stroke(toggleBtn, 0.55, 1.2)
+
+local dot = make("Frame", {
+	Size = UDim2.fromOffset(10, 10),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -1, 0, 1),
+	BackgroundColor3 = C.red,
+	Visible = false,
+	ZIndex = 21,
+}, toggleBtn)
+round(dot, 5)
+
+-- status banner at the top of the screen
+local banner = make("TextLabel", {
+	Size = UDim2.fromOffset(280, 28),
+	AnchorPoint = Vector2.new(0.5, 0),
+	Position = UDim2.new(0.5, 0, 0, 46),
+	BackgroundColor3 = C.tint,
+	BackgroundTransparency = 0.25,
+	TextColor3 = WHITE,
+	Font = Enum.Font.GothamMedium,
+	TextSize = 13,
+	Visible = false,
+	ZIndex = 20,
+}, gui)
+round(banner, 10)
+stroke(banner, 0.6, 1)
+
+local sayToken = 0
+local function say(text, secs)
+	sayToken += 1
+	local mine = sayToken
+	banner.Text = text
+	banner.Visible = true
+	if secs then
+		task.delay(secs, function()
+			if mine == sayToken and not tapOn then
+				banner.Visible = false
+			end
+		end)
+	end
+end
+
+---------------------------------------------------------------------
+-- WINDOW (centered, resizable, with lock)
+---------------------------------------------------------------------
+local winW, winH = WINDOW_W, WINDOW_H
+local sizeLocked = false
+
+local win = make("CanvasGroup", {
+	Name = "Window",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromOffset(winW, winH),
+	BackgroundColor3 = C.tint,
+	BackgroundTransparency = 0.32,
+	BorderSizePixel = 0,
+	GroupTransparency = 1,
+	Visible = false,
+	Active = true,
+}, gui)
+round(win, 18)
+stroke(win, 0.6, 1.2)
+
+local scale = make("UIScale", {Scale = 0.92}, win)
+
+-- soft light sheen across the glass
+local sheen = make("Frame", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = WHITE,
+	BorderSizePixel = 0,
+	Active = false,
+}, win)
+round(sheen, 18)
+make("UIGradient", {
+	Rotation = 35,
+	Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.84),
+		NumberSequenceKeypoint.new(0.5, 0.96),
+		NumberSequenceKeypoint.new(1, 1),
+	}),
+}, sheen)
+
+local inner = make("Frame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1}, win)
+make("UIPadding", {
+	PaddingTop = UDim.new(0, 10),
+	PaddingBottom = UDim.new(0, 10),
+	PaddingLeft = UDim.new(0, 10),
+	PaddingRight = UDim.new(0, 10),
+}, inner)
+
+-- header
+textLabel({
+	Text = "ADMIN",
+	Size = UDim2.new(1, -90, 0, 26),
+	Font = Enum.Font.GothamBlack,
+	TextSize = 17,
+}, inner)
+
+local closeBtn = button({
+	Text = "X",
+	Size = UDim2.fromOffset(26, 26),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, 0, 0, 0),
+	BackgroundColor3 = C.red,
+	TextSize = 12,
+}, inner)
+
+local lockBtn = button({
+	Text = "🔓",
+	Size = UDim2.fromOffset(34, 26),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -32, 0, 0),
+	TextSize = 14,
+}, inner)
+
+-- tabs
+local TAB_NAMES = {"Logs", "Relay", "Tap", "Cmds"}
+local tabBar = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 28),
+	Position = UDim2.fromOffset(0, 32),
+	BackgroundTransparency = 1,
+}, inner)
+
+local content = make("Frame", {
+	Size = UDim2.new(1, 0, 1, -68),
+	Position = UDim2.fromOffset(0, 66),
+	BackgroundTransparency = 1,
+}, inner)
+
+local tabButtons, pages = {}, {}
+
+local function styleTab(b, on)
+	b.BackgroundColor3 = on and C.accent or WHITE
+	b.BackgroundTransparency = on and 0.2 or 0.86
+end
+
+local function refreshBadges()
+	tabButtons.Logs.Text = unread and "Logs •" or "Logs"
+	dot.Visible = unread and not isOpen
+end
+
+local function showTab(name)
+	currentTab = name
+	for n, page in pages do
+		page.Visible = (n == name)
+		styleTab(tabButtons[n], n == name)
+	end
+	if name == "Logs" and isOpen then
+		unread = false
+	end
+	refreshBadges()
+end
+
+for i, name in TAB_NAMES do
+	local b = button({
+		Text = name,
+		Size = UDim2.new(1 / #TAB_NAMES, -4, 1, 0),
+		Position = UDim2.new((i - 1) / #TAB_NAMES, 2, 0, 0),
+		TextSize = 13,
+	}, tabBar)
+	tabButtons[name] = b
+	pages[name] = make("Frame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Visible = false,
+	}, content)
+	b.Activated:Connect(function()
+		showTab(name)
+	end)
+end
+
+-- resize grip (bottom-right corner)
+local grip = button({
+	Text = "◢",
+	Size = UDim2.fromOffset(26, 26),
+	AnchorPoint = Vector2.new(1, 1),
+	Position = UDim2.new(1, 4, 1, 4),
+	TextSize = 12,
+	ZIndex = 10,
+}, inner)
+
+lockBtn.Activated:Connect(function()
+	sizeLocked = not sizeLocked
+	lockBtn.Text = sizeLocked and "🔒" or "🔓"
+	lockBtn.BackgroundColor3 = sizeLocked and C.accent or WHITE
+	lockBtn.BackgroundTransparency = sizeLocked and 0.2 or 0.86
+	grip.Visible = not sizeLocked
+end)
+
+local resizing = false
+local rStart, rW, rH = nil, 0, 0
+
+grip.InputBegan:Connect(function(input)
+	if sizeLocked then
+		return
+	end
+	local t = input.UserInputType
+	if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then
+		resizing = true
+		rStart = Vector2.new(input.Position.X, input.Position.Y)
+		rW, rH = winW, winH
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if not resizing then
+		return
+	end
+	local t = input.UserInputType
+	if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseMovement then
+		local d = Vector2.new(input.Position.X, input.Position.Y) - rStart
+		local vp = gui.AbsoluteSize
+		-- the window grows from the center, so the corner follows your finger at 2x
+		winW = math.clamp(rW + d.X * 2, MIN_W, math.max(MIN_W, vp.X * 0.96))
+		winH = math.clamp(rH + d.Y * 2, MIN_H, math.max(MIN_H, vp.Y * 0.92))
+		win.Size = UDim2.fromOffset(winW, winH)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	local t = input.UserInputType
+	if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then
+		resizing = false
+	end
+end)
+
+---------------------------------------------------------------------
+-- LOGS TAB: behavior log (;commands) + chat spy
+---------------------------------------------------------------------
+local logs = {}
+local lineCounter = 0
+
+local function logColumn(title, side, parent)
+	local col = make("Frame", {
+		Size = UDim2.new(0.5, -3, 1, 0),
+		Position = side == 0 and UDim2.new(0, 0, 0, 0) or UDim2.new(0.5, 3, 0, 0),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.92,
+	}, parent)
+	round(col, 12)
+	stroke(col, 0.82, 1)
+
+	textLabel({
+		Text = title,
+		Size = UDim2.new(1, -56, 0, 22),
+		Position = UDim2.fromOffset(8, 2),
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+	}, col)
+
+	local clear = button({
+		Text = "Clear",
+		Size = UDim2.fromOffset(44, 18),
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -6, 0, 4),
+		TextSize = 10,
+	}, col)
+
+	local scroll = make("ScrollingFrame", {
+		Size = UDim2.new(1, -8, 1, -28),
+		Position = UDim2.fromOffset(4, 26),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	}, col)
+	make("UIListLayout", {Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder}, scroll)
+
+	logs[scroll] = {}
+	clear.Activated:Connect(function()
+		for _, l in logs[scroll] do
+			l:Destroy()
+		end
+		logs[scroll] = {}
+	end)
+
+	return scroll
+end
+
+local cmdScroll = logColumn("Behavior logs  ( ; )", 0, pages.Logs)
+local spyScroll = logColumn("Chat spy", 1, pages.Logs)
+
+local function esc(s)
+	return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"))
+end
+
+local function addLine(scroll, rich)
+	local list = logs[scroll]
+	local atBottom = scroll.CanvasPosition.Y >= scroll.AbsoluteCanvasSize.Y - scroll.AbsoluteSize.Y - 10
+
+	lineCounter += 1
+	local l = make("TextLabel", {
+		Size = UDim2.new(1, -6, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		RichText = true,
+		Text = rich,
+		TextWrapped = true,
+		TextColor3 = WHITE,
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		LayoutOrder = lineCounter,
+	}, scroll)
+
+	table.insert(list, l)
+	if #list > LOG_MAX then
+		table.remove(list, 1):Destroy()
+	end
+
+	if atBottom then
+		task.spawn(function()
+			task.wait()
+			scroll.CanvasPosition = Vector2.new(0, scroll.AbsoluteCanvasSize.Y)
+		end)
+	end
+end
+
+local function onChat(name, text)
+	text = text:sub(1, 200)
+	local stamp = '<font color="#9aa8ff">' .. os.date("%H:%M") .. "</font> <b>" .. esc(name) .. "</b>: "
+
+	if text:sub(1, 1) == ";" then
+		addLine(cmdScroll, stamp .. '<font color="#ffd479">' .. esc(text) .. "</font>")
+		if not (isOpen and currentTab == "Logs") then
+			unread = true
+			refreshBadges()
+		end
+	else
+		addLine(spyScroll, stamp .. esc(text))
+	end
+end
+
+---------------------------------------------------------------------
+-- RELAY TAB: on/off + ban players from all commands
+---------------------------------------------------------------------
+local relayPage = pages.Relay
+
+local relayToggle = button({
+	Size = UDim2.new(1, 0, 0, 36),
+	TextSize = 14,
+}, relayPage)
+
+local function paintRelay()
+	relayToggle.Text = enabled and "Relay: ON" or "Relay: OFF"
+	relayToggle.BackgroundColor3 = enabled and C.green or C.red
+	relayToggle.BackgroundTransparency = 0.2
+end
+paintRelay()
+
+relayToggle.Activated:Connect(function()
+	enabled = not enabled
+	paintRelay()
+end)
+
+textLabel({
+	Text = "Ban players from all commands",
+	Size = UDim2.new(1, 0, 0, 16),
+	Position = UDim2.fromOffset(2, 42),
+	TextColor3 = C.muted,
+	TextSize = 11,
+}, relayPage)
+
+local playerList = make("ScrollingFrame", {
+	Size = UDim2.new(1, 0, 1, -62),
+	Position = UDim2.fromOffset(0, 62),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 3,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, relayPage)
+make("UIListLayout", {Padding = UDim.new(0, 4)}, playerList)
+
+local banGet, banSet -- set by the loader below
+local nameCache = {}
+
+local function nameFor(id)
+	if nameCache[id] then
+		return nameCache[id]
+	end
+	local ok, n = pcall(function()
+		return Players:GetNameFromUserIdAsync(id)
+	end)
+	nameCache[id] = ok and n or tostring(id)
+	return nameCache[id]
+end
+
+local function addPlayerRow(userId, text)
+	local row = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 34),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.9,
+	}, playerList)
+	round(row, 10)
+	stroke(row, 0.85, 1)
+
+	local nameLabel = textLabel({
+		Text = text,
+		Size = UDim2.new(1, -78, 1, 0),
+		Position = UDim2.fromOffset(10, 0),
+		TextSize = 12,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, row)
+
+	local b = button({
+		Size = UDim2.fromOffset(62, 24),
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -5, 0.5, 0),
+		TextSize = 12,
+	}, row)
+
+	local function paint()
+		local isBanned = bannedUsers[userId]
+		b.Text = isBanned and "Unban" or "Ban"
+		b.BackgroundColor3 = isBanned and C.green or C.red
+		b.BackgroundTransparency = 0.2
+	end
+	paint()
+
+	b.Activated:Connect(function()
+		bannedUsers[userId] = (not bannedUsers[userId]) or nil
+		paint()
+		if banSet then
+			banSet:FireServer(userId, bannedUsers[userId] == true)
+		end
+	end)
+
+	return nameLabel
+end
+
+local function rebuildPlayers()
+	for _, c in playerList:GetChildren() do
+		if c:IsA("Frame") then
+			c:Destroy()
+		end
+	end
+
+	for _, p in Players:GetPlayers() do
+		if p ~= lp then
+			addPlayerRow(p.UserId, p.DisplayName .. " (@" .. p.Name .. ")")
+		end
+	end
+
+	-- banned players who aren't here right now (so you can unban them)
+	for id in bannedUsers do
+		if not Players:GetPlayerByUserId(id) then
+			local nameLabel = addPlayerRow(id, "loading...")
+			task.spawn(function()
+				nameLabel.Text = "@" .. nameFor(id) .. " (offline)"
+			end)
+		end
+	end
+end
+
+Players.PlayerAdded:Connect(rebuildPlayers)
+Players.PlayerRemoving:Connect(function()
+	task.defer(rebuildPlayers)
+end)
+
+---------------------------------------------------------------------
+-- TAP TAB: type a command, turn tap mode on, then tap a player
+---------------------------------------------------------------------
+local setOpen -- defined below
+
+local tapPage = make("ScrollingFrame", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 3,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, pages.Tap)
+make("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, tapPage)
+
+local cmdBox = textBox("command (e.g. freeze)", {Size = UDim2.new(1, -6, 0, 34), LayoutOrder = 1}, tapPage)
+local amtBox = textBox("amount (optional)", {Size = UDim2.new(1, -6, 0, 34), LayoutOrder = 2}, tapPage)
+
+local tapToggle = button({
+	Size = UDim2.new(1, -6, 0, 36),
+	TextSize = 14,
+	LayoutOrder = 3,
+}, tapPage)
+
+textLabel({
+	Text = "Turn ON and the menu closes. Then tap a player to run the command on them.",
+	Size = UDim2.new(1, -6, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	TextColor3 = C.muted,
+	TextSize = 12,
+	TextWrapped = true,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	LayoutOrder = 4,
+}, tapPage)
+
+local function cleanCmd()
+	local c = cmdBox.Text:lower():gsub("[^%w]", "")
+	return c
+end
+
+local function paintTap()
+	tapToggle.Text = tapOn and "Tap mode: ON" or "Tap mode: OFF"
+	tapToggle.BackgroundColor3 = tapOn and C.green or C.red
+	tapToggle.BackgroundTransparency = 0.2
+	if tapOn then
+		say("TAP MODE: " .. cleanCmd() .. " (tap a player)")
+	else
+		banner.Visible = false
+	end
+end
+paintTap()
+
+tapToggle.Activated:Connect(function()
+	if not tapOn and cleanCmd() == "" then
+		say("Type a command first", 2)
+		return
+	end
+	tapOn = not tapOn
+	paintTap()
+	if tapOn then
+		setOpen(false)
+	end
+end)
+
+cmdBox.FocusLost:Connect(function()
+	if tapOn then
+		paintTap()
+	end
+end)
+
+local mouse = lp:GetMouse()
+
+local function overOwnGui()
+	local pg = lp:FindFirstChild("PlayerGui")
+	if not pg then
+		return false
+	end
+	local loc = UserInputService:GetMouseLocation()
+	for _, g in pg:GetGuiObjectsAtPosition(loc.X, loc.Y) do
+		if g:IsDescendantOf(gui) then
+			return true
+		end
+	end
+	return false
+end
+
+local lastTapAt = 0
+
+mouse.Button1Down:Connect(function()
+	if not tapOn then
+		return
+	end
+	if UserInputService:GetFocusedTextBox() or overOwnGui() then
+		return
+	end
+
+	local hit = mouse.Target
+	if not hit then
+		return
+	end
+
+	local model = hit:FindFirstAncestorOfClass("Model")
+	local p = model and Players:GetPlayerFromCharacter(model)
+	if not p then
+		return
+	end
+
+	if os.clock() - lastTapAt < 0.7 then
+		return -- avoid double taps
+	end
+	lastTapAt = os.clock()
+
+	local cmd = cleanCmd()
+	if cmd == "" then
+		say("Type a command first", 2)
+		return
+	end
+
+	local nm = cmdName(p)
+	if not nm then
+		say("Can't target " .. p.Name .. " (name has _)", 2.5)
+		return
+	end
+
+	local out = OUT_PREFIX .. cmd .. SEPARATOR .. nm
+	local amt = tonumber(amtBox.Text)
+	if amt then
+		out = out .. SEPARATOR .. amt
+	end
+
+	enqueue(out)
+	say("Sent: " .. cmd .. " > " .. p.DisplayName)
+
+	task.delay(2, function()
+		if tapOn then
+			paintTap()
+		end
+	end)
+end)
+
+---------------------------------------------------------------------
+-- CMDS TAB: ban / unban command words (oval chips)
+---------------------------------------------------------------------
+local cmdsPage = pages.Cmds
+local selected = {}
+local cmdSet -- RemoteEvent that saves the list (set by the loader)
+
+-- 1) add a command (on top)
+local addBox = textBox("add a command to ban, or type to search", {
+	Size = UDim2.new(1, -70, 0, 32),
+}, cmdsPage)
+
+local addBtn = button({
+	Text = "+ Add",
+	Size = UDim2.fromOffset(62, 32),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, 0, 0, 0),
+	BackgroundColor3 = C.green,
+	TextSize = 13,
+}, cmdsPage)
+
+-- 2) tiny controls above the box
+local countLabel = textLabel({
+	Text = "",
+	Size = UDim2.new(1, -120, 0, 18),
+	Position = UDim2.fromOffset(2, 38),
+	TextColor3 = C.muted,
+	TextSize = 11,
+}, cmdsPage)
+
+local delBtn = button({
+	Text = "Delete (0)",
+	Size = UDim2.fromOffset(66, 18),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, 0, 0, 38),
+	BackgroundColor3 = C.red,
+	TextSize = 10,
+}, cmdsPage)
+
+local resetBtn = button({
+	Text = "Reset",
+	Size = UDim2.fromOffset(42, 18),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -72, 0, 38),
+	TextSize = 10,
+}, cmdsPage)
+
+-- 3) the box of choices
+local chipBox = make("ScrollingFrame", {
+	Size = UDim2.new(1, 0, 1, -60),
+	Position = UDim2.fromOffset(0, 60),
+	BackgroundColor3 = WHITE,
+	BackgroundTransparency = 0.92,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 3,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, cmdsPage)
+round(chipBox, 12)
+stroke(chipBox, 0.82, 1)
+make("UIPadding", {
+	PaddingTop = UDim.new(0, 8),
+	PaddingLeft = UDim.new(0, 8),
+	PaddingRight = UDim.new(0, 4),
+	PaddingBottom = UDim.new(0, 4),
+}, chipBox)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Wraps = true,
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, chipBox)
+
+local function selCount()
+	local n = 0
+	for _ in selected do
+		n += 1
+	end
+	return n
+end
+
+local function updateCmdControls()
+	local n = selCount()
+	delBtn.Text = "Delete (" .. n .. ")"
+	delBtn.BackgroundTransparency = n > 0 and 0.15 or 0.7
+	countLabel.Text = "Banned commands: " .. #bannedList .. "  -  tap to select"
+end
+
+local function paintChip(chip, word)
+	local on = selected[word]
+	chip.BackgroundColor3 = on and C.accent or WHITE
+	chip.BackgroundTransparency = on and 0.15 or 0.85
+end
+
+local function rebuildChips()
+	for _, c in chipBox:GetChildren() do
+		if c:IsA("Frame") then
+			c:Destroy()
+		end
+	end
+
+	-- forget selections that no longer exist
+	local still = {}
+	for _, w in bannedList do
+		still[w] = true
+	end
+	for w in selected do
+		if not still[w] then
+			selected[w] = nil
+		end
+	end
+
+	local filter = normWord(addBox.Text)
+
+	for i = #bannedList, 1, -1 do -- newest first
+		local word = bannedList[i]
+		if filter == "" or word:find(filter, 1, true) then
+			local wrap = make("Frame", {
+				Size = UDim2.fromOffset(0, 30),
+				AutomaticSize = Enum.AutomaticSize.X,
+				BackgroundTransparency = 1,
+				LayoutOrder = #bannedList - i,
+			}, chipBox)
+			make("UIPadding", {PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6)}, wrap)
+
+			local chip = make("TextButton", {
+				Text = word,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 24),
+				TextColor3 = WHITE,
+				Font = Enum.Font.Gotham,
+				TextSize = 12,
+				AutoButtonColor = false,
+			}, wrap)
+			make("UICorner", {CornerRadius = UDim.new(1, 0)}, chip) -- oval
+			make("UIPadding", {PaddingLeft = UDim.new(0, 11), PaddingRight = UDim.new(0, 11)}, chip)
+			stroke(chip, 0.75, 1)
+			paintChip(chip, word)
+
+			chip.Activated:Connect(function()
+				selected[word] = (not selected[word]) or nil
+				paintChip(chip, word)
+				updateCmdControls()
+			end)
+		end
+	end
+
+	updateCmdControls()
+end
+
+local function saveCmds()
+	if cmdSet then
+		cmdSet:FireServer(bannedList)
+	end
+end
+
+addBox:GetPropertyChangedSignal("Text"):Connect(rebuildChips)
+
+addBtn.Activated:Connect(function()
+	local ok, info = addBannedWord(addBox.Text)
+	if ok then
+		addBox.Text = ""
+		say("Banned: " .. info, 2)
+		rebuildChips()
+		saveCmds()
+	else
+		say(info, 2)
+	end
+end)
+
+addBox.FocusLost:Connect(function(enterPressed)
+	if enterPressed and addBox.Text ~= "" then
+		local ok, info = addBannedWord(addBox.Text)
+		if ok then
+			addBox.Text = ""
+			say("Banned: " .. info, 2)
+			rebuildChips()
+			saveCmds()
+		else
+			say(info, 2)
+		end
+	end
+end)
+
+delBtn.Activated:Connect(function()
+	local n = selCount()
+	if n == 0 then
+		return
+	end
+	removeBannedWords(selected)
+	selected = {}
+	say("Unbanned " .. n .. " command(s)", 2)
+	rebuildChips()
+	saveCmds()
+end)
+
+local resetArmed = false
+resetBtn.Activated:Connect(function()
+	if not resetArmed then
+		resetArmed = true
+		resetBtn.Text = "Sure?"
+		task.delay(3, function()
+			resetArmed = false
+			resetBtn.Text = "Reset"
+		end)
+		return
+	end
+	resetArmed = false
+	resetBtn.Text = "Reset"
+	bannedList = table.clone(DEFAULT_BANNED)
+	rebuildSet()
+	selected = {}
+	say("Command list reset", 2)
+	rebuildChips()
+	saveCmds()
+end)
+
+rebuildChips()
+
+---------------------------------------------------------------------
+-- LOAD SAVED LISTS + LOG FEED FROM BanStore
+---------------------------------------------------------------------
+task.spawn(function()
+	local function find(name, secs)
+		return ReplicatedStorage:WaitForChild(name, secs)
+	end
+
+	banGet = find("RelayBanGet", 8)
+	banSet = find("RelayBanSet", 2)
+	local cmdGet = find("RelayCmdGet", 2)
+	cmdSet = find("RelayCmdSet", 2)
+	local logRemote = find("RelayLog", 2)
+
+	if not (banGet and banSet and cmdGet and cmdSet and logRemote) then
+		warn("[AdminPanel] BanStore script not found. Lists won't be saved and the Logs tab uses client chat only.")
+	end
+
+	-- logs: server feed (shows silent ; commands too) or plain client chat as a fallback
+	if logRemote then
+		logRemote.OnClientEvent:Connect(function(_, name, text)
+			onChat(name, text)
+		end)
+	else
+		TextChatService.MessageReceived:Connect(function(message)
+			local source = message.TextSource
+			if not source then
+				return
+			end
+			local p = Players:GetPlayerByUserId(source.UserId)
+			onChat(p and p.Name or "?", message.Text)
+		end)
+	end
+
+	if banGet then
+		local ok, saved = pcall(function()
+			return banGet:InvokeServer()
+		end)
+		if ok and type(saved) == "table" then
+			for id in saved do
+				bannedUsers[tonumber(id)] = true
+			end
+			rebuildPlayers()
+		end
+	end
+
+	if cmdGet then
+		local ok, saved = pcall(function()
+			return cmdGet:InvokeServer()
+		end)
+		if ok and type(saved) == "table" then
+			bannedList = {}
+			for _, w in saved do
+				local n = normWord(w)
+				if n ~= "" then
+					table.insert(bannedList, n)
+				end
+			end
+			rebuildSet()
+			rebuildChips()
+			if DEBUG then
+				print("[AdminPanel] loaded saved command list:", #bannedList)
+			end
+		end
+	end
+end)
+
+---------------------------------------------------------------------
+-- OPEN / CLOSE
+---------------------------------------------------------------------
+local TWEEN = TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+setOpen = function(open)
+	if open == isOpen then
+		return
+	end
+	isOpen = open
+
+	if open then
+		local vp = gui.AbsoluteSize
+		win.Size = UDim2.fromOffset(math.min(winW, vp.X * 0.96), math.min(winH, vp.Y * 0.92))
+		win.Visible = true
+		TweenService:Create(win, TWEEN, {GroupTransparency = 0}):Play()
+		TweenService:Create(scale, TWEEN, {Scale = 1}):Play()
+		blurTo(14)
+		rebuildPlayers()
+		if currentTab == "Logs" then
+			unread = false
+		end
+		refreshBadges()
+	else
+		TweenService:Create(win, TWEEN, {GroupTransparency = 1}):Play()
+		TweenService:Create(scale, TWEEN, {Scale = 0.92}):Play()
+		blurTo(0)
+		task.delay(0.25, function()
+			if not isOpen then
+				win.Visible = false
+			end
+		end)
+		refreshBadges()
+	end
+end
+
+closeBtn.Activated:Connect(function()
+	setOpen(false)
+end)
+
+-- the top-left button: tap = open/close, drag = move it somewhere else
+local dragging, dragMoved = false, false
+local dragStart, startPos = nil, nil
+
+toggleBtn.InputBegan:Connect(function(input)
+	local t = input.UserInputType
+	if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then
+		dragging = true
+		dragMoved = false
+		dragStart = Vector2.new(input.Position.X, input.Position.Y)
+		startPos = toggleBtn.Position
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if not dragging then
+		return
+	end
+	local t = input.UserInputType
+	if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseMovement then
+		local d = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+		if d.Magnitude > 8 then
+			dragMoved = true
+		end
+		if dragMoved then
+			toggleBtn.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+		end
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	local t = input.UserInputType
+	if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then
+		dragging = false
+	end
+end)
+
+toggleBtn.Activated:Connect(function()
+	if dragMoved then
+		dragMoved = false
+		return
+	end
+	setOpen(not isOpen)
+end)
+
+showTab("Logs")
+
+if DEBUG then
+	print("[AdminPanel] ready. Tap the round button at the top-left.")
+end
