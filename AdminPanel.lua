@@ -864,15 +864,39 @@ local noBtn = choice("No", Color3.fromRGB(220, 53, 69), 0.53)
 
 local confirmStep, confirmName, confirmAction = 0, "", nil
 
+-- the final "Yes" sits where the first one was, so it stays locked briefly to stop double taps
+local YES_GREEN = Color3.fromRGB(40, 167, 69)
+local FINAL_YES_DELAY = 1.3
+local yesLocked = false
+local lockToken = 0
+
+local function setYesLock(locked)
+	lockToken += 1
+	yesLocked = locked
+	yesBtn.BackgroundColor3 = locked and Color3.fromRGB(110, 110, 120) or YES_GREEN
+	yesBtn.Text = locked and "Wait..." or "Yes"
+end
+
 local function askClear(name, action)
+	setYesLock(false)
 	confirmStep, confirmName, confirmAction = 1, name, action
 	confirmText.Text = "are you sure about deleting the whole chat history? 🤨"
 	confirm.Visible = true
 end
 
 yesBtn.Activated:Connect(function()
+	if yesLocked then
+		return
+	end
 	if confirmStep == 1 then
 		confirmStep = 2
+		setYesLock(true)
+		local mine = lockToken
+		task.delay(FINAL_YES_DELAY, function()
+			if lockToken == mine then
+				setYesLock(false)
+			end
+		end)
 		confirmText.Text = "are you really really sure about this? Deleting this means the whole "
 			.. confirmName .. " chat history will be wiped and will never be returned again😔"
 	elseif confirmStep == 2 then
@@ -1506,7 +1530,7 @@ local tapToggle = button({
 }, tapPage)
 
 textLabel({
-	Text = "Turn ON and the menu closes. Then tap a player to run the command on them.",
+	Text = "Tap mode allows you to instantly say your desired commands by clicking or tapping on someone.",
 	Size = UDim2.new(1, -6, 0, 0),
 	AutomaticSize = Enum.AutomaticSize.Y,
 	TextColor3 = C.muted,
@@ -2024,7 +2048,7 @@ do
 			LayoutOrder = nextOrder(),
 		}, page)
 		local active = button({
-			Size = UDim2.new(1, -42, 1, 0),
+			Size = UDim2.new(1, -72, 1, 0),
 			BackgroundColor3 = C.green,
 		}, row)
 		local arrow = button({
@@ -2034,7 +2058,18 @@ do
 			Position = UDim2.fromScale(1, 0),
 		}, row)
 		label("tap/click here to manually " .. manualName .. "  (the arrow)", C.muted, page)
-		label("ℹ️ " .. info, WHITE, page)
+		local infoLabel = label("ℹ️ " .. info, WHITE, page)
+		infoLabel.Visible = false
+		local help = button({
+			Text = "(?)",
+			Size = UDim2.fromOffset(24, 24),
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, -42, 0, 4),
+			TextSize = 10,
+		}, row)
+		help.Activated:Connect(function()
+			infoLabel.Visible = not infoLabel.Visible
+		end)
 
 		local panel = make("Frame", {
 			Size = UDim2.new(1, 0, 0, 0),
