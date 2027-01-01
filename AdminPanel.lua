@@ -1,7 +1,7 @@
 -- AdminPanel (LocalScript)
 -- Put this in StarterPlayer > StarterPlayerScripts.
 -- Glass menu: round button at the top-left opens a centered, resizable window.
--- Tabs: Logs (command log + chat spy), Relay, Tap, Cmds (ban / unban command words).
+-- Tabs: Logs (live logs, find player), Relay (relay, command words), Tap, Custom.
 -- Needs BanStore (server) for saving lists and for the Logs feed.
 
 local Players = game:GetService("Players")
@@ -274,14 +274,153 @@ local function enqueue(text)
 end
 
 ---------------------------------------------------------------------
+-- CUSTOM COMMANDS: punish / unpunish / loop
+---------------------------------------------------------------------
+local PUNISH = {"freeze", "blind", "mute", "glitch"}
+local UNPUNISH = {"unblind", "unfreeze", "unmute", "tospawn"}
+local MAX_LOOP_TIMES = 50
+
+local custom = {}
+local loops = {} -- [sender userId] = token of the running loop
+
+-- same rules for normal relay and looped commands; returns the text to send or nil
+local function buildCommand(sender, cmd, word, amountWord)
+	local target = resolveTarget(sender, word)
+	if not target or (SELF_ONLY[cmd] and target ~= cmdName(sender)) then
+		return nil
+	end
+	local out = OUT_PREFIX .. cmd .. SEPARATOR .. target
+	local amount = tonumber(amountWord)
+	if amount then
+		if MAX_AMOUNT[cmd] then
+			amount = math.min(amount, MAX_AMOUNT[cmd])
+		end
+		out = out .. SEPARATOR .. amount
+	end
+	return out
+end
+
+do
+	local function sendAll(sender, list, word)
+		local target = resolveTarget(sender, word)
+		if not target or (sender ~= lp and target == cmdName(lp)) then
+			return false -- players can't punish the admin
+		end
+		for _, c in list do
+			enqueue(OUT_PREFIX .. c .. SEPARATOR .. target)
+		end
+		return true
+	end
+
+	function custom.punish(sender, args)
+		return sendAll(sender, PUNISH, args[2])
+	end
+
+	function custom.unpunish(sender, args)
+		return sendAll(sender, UNPUNISH, args[2])
+	end
+	custom.relieve = custom.unpunish
+	custom.relieved = custom.unpunish
+
+	-- loop <cmd> <target> [amount] <times> <speed>
+	function custom.loop(sender, args)
+		local n = #args
+		if n ~= 5 and n ~= 6 then
+			return false
+		end
+		local cmd, word = args[2]:lower(), args[3]
+		local amount = n == 6 and args[4] or nil
+		local times, speed = tonumber(args[n - 1]), tonumber(args[n])
+		if custom[cmd] or cmd == "unloop" or not times or not speed
+			or not (times >= 1) or not (speed >= 0) then
+			return false
+		end
+		times = math.floor(math.min(times, MAX_LOOP_TIMES))
+		speed = math.min(speed, 10)
+		-- speed = commands per second; 0 = the normal send delay
+		local delay = speed > 0 and 1 / speed or SEND_DELAY
+
+		if not buildCommand(sender, cmd, word, amount) then
+			return false
+		end
+
+		local id, token = sender.UserId, {}
+		loops[id] = token
+		task.spawn(function()
+			for _ = 1, times do
+				if loops[id] ~= token or not sender.Parent or containsBanned(args)
+					or (sender ~= lp and (not enabled or bannedUsers[id])) then
+					break
+				end
+				local out = buildCommand(sender, cmd, word, amount)
+				if not out then
+					break -- the target left
+				end
+				task.spawn(function()
+					local ok, err = pcall(function()
+						general:SendAsync(out)
+					end)
+					if DEBUG then
+						print("[AdminPanel] loop sent:", out, "| ok:", ok, err or "")
+					end
+				end)
+				task.wait(delay)
+			end
+			if loops[id] == token then
+				loops[id] = nil
+			end
+		end)
+		return true
+	end
+
+	function custom.unloop(sender)
+		if sender == lp then
+			table.clear(loops) -- you stop everyone's loops
+		else
+			loops[sender.UserId] = nil
+		end
+		return true
+	end
+end
+
+---------------------------------------------------------------------
 -- PLAYERS' ! COMMANDS
 ---------------------------------------------------------------------
 local last = {}
+
+-- your own custom commands: no prefix, and the word count must fit so normal sentences don't trigger them
+local CUSTOM_WORDS = {
+	punish = {[2] = true},
+	unpunish = {[2] = true},
+	relieve = {[2] = true},
+	relieved = {[2] = true},
+	loop = {[5] = true, [6] = true},
+	unloop = {[1] = true},
+}
+
+local function runOwnCustom(text)
+	local args = {}
+	for word in text:gmatch("%S+") do
+		table.insert(args, word)
+	end
+	local cmd = (args[1] or ""):lower()
+	local counts = CUSTOM_WORDS[cmd]
+	if not counts or not counts[#args] then
+		return false
+	end
+	if not containsBanned(args) then
+		custom[cmd](lp, args)
+	end
+	return true
+end
 
 TextChatService.MessageReceived:Connect(function(message)
 	local source = message.TextSource
 	if not source then
 		return -- system message
+	end
+	if source.UserId == lp.UserId and runOwnCustom(message.Text) then
+		return
 	end
 	if source.UserId == lp.UserId and not TEST_WITH_OWN_MESSAGES then
 		return
@@ -318,35 +457,24 @@ TextChatService.MessageReceived:Connect(function(message)
 		return
 	end
 
-	if last[sender] and os.clock() - last[sender] < COOLDOWN then
+	if cmd ~= "unloop" and last[sender] and os.clock() - last[sender] < COOLDOWN then
 		return
 	end
 	last[sender] = os.clock()
 
-	local target = resolveTarget(sender, args[2])
-	if not target then
-		return
+	if custom[cmd] then
+		return -- custom commands are only for you, typed without "!"
 	end
 
-	if SELF_ONLY[cmd] and target ~= cmdName(sender) then
-		return
+	local out = buildCommand(sender, cmd, args[2], args[3])
+	if out then
+		enqueue(out)
 	end
-
-	local out = OUT_PREFIX .. cmd .. SEPARATOR .. target
-
-	local amount = tonumber(args[3])
-	if amount then
-		if MAX_AMOUNT[cmd] then
-			amount = math.min(amount, MAX_AMOUNT[cmd])
-		end
-		out = out .. SEPARATOR .. amount
-	end
-
-	enqueue(out)
 end)
 
 Players.PlayerRemoving:Connect(function(p)
 	last[p] = nil
+	loops[p.UserId] = nil
 end)
 
 ---------------------------------------------------------------------
@@ -577,7 +705,7 @@ local lockBtn = button({
 }, inner)
 
 -- tabs
-local TAB_NAMES = {"Logs", "Find", "Relay", "Tap", "Cmds"}
+local TAB_NAMES = {"Logs", "Relay", "Tap", "Custom"}
 local tabBar = make("Frame", {
 	Size = UDim2.new(1, 0, 0, 28),
 	Position = UDim2.fromOffset(0, 32),
@@ -591,6 +719,9 @@ local content = make("Frame", {
 }, inner)
 
 local tabButtons, pages = {}, {}
+-- shown as sub-tabs of Logs and Relay
+local findPage = make("Frame", {BackgroundTransparency = 1}, nil)
+local cmdsPage = make("Frame", {BackgroundTransparency = 1}, nil)
 
 local function styleTab(b, on)
 	b.BackgroundColor3 = on and C.accent or WHITE
@@ -997,7 +1128,7 @@ end
 ---------------------------------------------------------------------
 -- FIND TAB: every saved message of one player
 ---------------------------------------------------------------------
-local findScroll = logColumn("Overall player chat", pages.Find, 30)
+local findScroll = logColumn("Overall player chat", findPage, 30)
 findScroll.Parent.Size = UDim2.fromScale(1, 1)
 
 local search = make("TextBox", {
@@ -1492,7 +1623,6 @@ end)
 ---------------------------------------------------------------------
 -- CMDS TAB: ban / unban command words (oval chips)
 ---------------------------------------------------------------------
-local cmdsPage = pages.Cmds
 local selected = {}
 local cmdSet -- RemoteEvent that saves the list (set by the loader)
 
@@ -1853,6 +1983,105 @@ toggleBtn.Activated:Connect(function()
 	end
 	setOpen(not isOpen)
 end)
+
+---------------------------------------------------------------------
+-- CUSTOM TAB
+---------------------------------------------------------------------
+do
+	local page = make("ScrollingFrame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	}, pages.Custom)
+	make("UIListLayout", {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder}, page)
+
+	local order = 0
+	local function box(placeholder)
+		order += 1
+		return textBox(placeholder, {Size = UDim2.new(1, -6, 0, 30), LayoutOrder = order}, page)
+	end
+	local function act(text, color, fn)
+		order += 1
+		local b = button({
+			Text = text,
+			Size = UDim2.new(1, -6, 0, 30),
+			BackgroundColor3 = color,
+			LayoutOrder = order,
+		}, page)
+		b.Activated:Connect(function()
+			say(fn() and (text .. ": ok") or (text .. ": check the fields"), 2)
+		end)
+	end
+
+	local targetBox = box("target (username or display name)")
+	act("Punish", C.red, function()
+		return custom.punish(lp, {"punish", targetBox.Text})
+	end)
+	act("Unpunish", C.green, function()
+		return custom.unpunish(lp, {"unpunish", targetBox.Text})
+	end)
+
+	local loopCmd = box("loop command (e.g. boombox)")
+	local loopAmount = box("amount (optional)")
+	local loopTimes = box("times (1-" .. MAX_LOOP_TIMES .. ")")
+	local loopSpeed = box("speed (0.00-10 per second)")
+	act("Start loop", C.accent, function()
+		local args = {"loop", (loopCmd.Text:gsub("[^%w]", "")), targetBox.Text}
+		if loopAmount.Text ~= "" then
+			table.insert(args, loopAmount.Text)
+		end
+		table.insert(args, loopTimes.Text)
+		table.insert(args, loopSpeed.Text)
+		return not containsBanned(args) and custom.loop(lp, args)
+	end)
+	act("Stop all loops", C.red, function()
+		return custom.unloop(lp)
+	end)
+end
+
+---------------------------------------------------------------------
+-- SUB-TABS: Find lives inside Logs, command words live inside Relay
+---------------------------------------------------------------------
+do
+	local function subTabs(page, firstName, secondName, second)
+		local first = make("Frame", {BackgroundTransparency = 1}, nil)
+		for _, child in page:GetChildren() do
+			child.Parent = first
+		end
+		first.Parent = page
+		second.Parent = page
+
+		local buttons = {}
+		local function show(which)
+			first.Visible = which == 1
+			second.Visible = which == 2
+			for i, b in buttons do
+				b.BackgroundColor3 = i == which and C.accent or WHITE
+				b.BackgroundTransparency = i == which and 0.2 or 0.86
+			end
+		end
+		for i, view in {first, second} do
+			view.Position = UDim2.fromOffset(0, 26)
+			view.Size = UDim2.new(1, 0, 1, -26)
+			buttons[i] = button({
+				Text = i == 1 and firstName or secondName,
+				Size = UDim2.new(0.5, -3, 0, 22),
+				Position = UDim2.new((i - 1) * 0.5, (i - 1) * 3, 0, 0),
+				TextSize = 11,
+			}, page)
+			buttons[i].Activated:Connect(function()
+				show(i)
+			end)
+		end
+		show(1)
+	end
+
+	subTabs(pages.Logs, "Live logs", "Find player", findPage)
+	subTabs(pages.Relay, "Relay", "Cmd words", cmdsPage)
+end
 
 showTab("Logs")
 
