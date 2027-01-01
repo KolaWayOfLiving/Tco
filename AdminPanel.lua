@@ -743,6 +743,79 @@ end
 
 local cmdScroll = logColumn("Behavior logs  ( ; )", 0, pages.Logs)
 local spyScroll = logColumn("Chat spy", 1, pages.Logs)
+local chatScroll = logColumn("Chat logs", 0, pages.Logs)
+
+-- normal chat on top, the other two side by side under it
+chatScroll.Parent.Size = UDim2.new(1, 0, 0.46, -3)
+for side, scroll in {cmdScroll, spyScroll} do
+	scroll.Parent.Size = UDim2.new(0.5, -3, 0.54, -3)
+	scroll.Parent.Position = UDim2.new((side - 1) * 0.5, (side - 1) * 3, 0.46, 3)
+end
+
+local copyOn = false
+local copyBtn = button({
+	Text = "Copy: OFF",
+	Size = UDim2.fromOffset(66, 18),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -54, 0, 4),
+	TextSize = 10,
+}, chatScroll.Parent)
+
+local copyHint = textLabel({
+	Text = "hold tap or right click to copy the text",
+	Size = UDim2.new(1, -16, 0, 14),
+	Position = UDim2.fromOffset(8, 24),
+	TextSize = 10,
+	Visible = false,
+}, chatScroll.Parent)
+
+-- fallback when there's no clipboard function: a box you can select and copy from
+local copyBox = make("TextBox", {
+	Size = UDim2.new(1, -8, 1, -28),
+	Position = UDim2.fromOffset(4, 26),
+	BackgroundColor3 = Color3.fromRGB(20, 20, 28),
+	TextColor3 = WHITE,
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextWrapped = true,
+	TextEditable = false,
+	ClearTextOnFocus = false,
+	Visible = false,
+	ZIndex = 5,
+}, chatScroll.Parent)
+
+copyBox.FocusLost:Connect(function()
+	copyBox.Visible = false
+end)
+
+copyBtn.Activated:Connect(function()
+	copyOn = not copyOn
+	copyBtn.Text = copyOn and "Copy: ON" or "Copy: OFF"
+	copyHint.Visible = copyOn
+	chatScroll.Position = UDim2.fromOffset(4, copyOn and 40 or 26)
+	chatScroll.Size = UDim2.new(1, -8, 1, copyOn and -42 or -28)
+	if not copyOn then
+		copyBox.Visible = false
+	end
+end)
+
+local function copyText(text)
+	if not copyOn then
+		return
+	end
+	if setclipboard and pcall(setclipboard, text) then
+		copyHint.Text = "copied!"
+		task.delay(1.5, function()
+			copyHint.Text = "hold tap or right click to copy the text"
+		end)
+	else
+		copyBox.Text = text
+		copyBox.Visible = true
+		copyBox:CaptureFocus()
+		copyBox.SelectionStart = 1
+		copyBox.CursorPosition = #text + 1
+	end
+end
 
 local function esc(s)
 	return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"))
@@ -779,6 +852,7 @@ local function addLine(scroll, rich)
 			scroll.CanvasPosition = Vector2.new(0, scroll.AbsoluteCanvasSize.Y)
 		end)
 	end
+	return l
 end
 
 local function onChat(name, text)
@@ -797,7 +871,28 @@ local function onChat(name, text)
 		end
 	else
 		addLine(spyScroll, stamp .. esc(text))
+
+		local line = addLine(chatScroll, stamp .. esc(text))
+		line.Active = true
+		line.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton2 then
+				copyText(text)
+			end
+		end)
+		line.TouchLongPress:Connect(function(_, state)
+			if state == Enum.UserInputState.Begin then
+				copyText(text)
+			end
+		end)
 	end
+end
+
+-- sender in white, receiver in black (white outline keeps black readable on the dark box)
+local function onWhisper(sender, receiver, text)
+	local stamp = '<font color="#9aa8ff">' .. os.date("%H:%M") .. "</font> [PM] "
+	local from = '<font color="#ffffff"><b>' .. esc(sender) .. "</b></font>"
+	local to = '<stroke color="#ffffff" thickness="1"><font color="#000000"><b>' .. esc(receiver) .. "</b></font></stroke>"
+	addLine(spyScroll, stamp .. from .. " to " .. to .. ": " .. esc(text:sub(1, 200)))
 end
 
 -- The game's chat script blanks ";" messages inside OnIncomingMessage, so MessageReceived
@@ -807,7 +902,7 @@ local seenIds, seenOrder = {}, {}
 
 local function spy(message)
 	local source = message.TextSource
-	if serverFeed or not source or message.Status ~= Enum.TextChatMessageStatus.Success then
+	if not source or message.Status ~= Enum.TextChatMessageStatus.Success then
 		return
 	end
 	local id = message.MessageId
@@ -821,8 +916,22 @@ local function spy(message)
 	end
 
 	local p = Players:GetPlayerByUserId(source.UserId)
+	local name = p and p.Name or source.Name
+
+	-- whisper channels are named "RBXWhisper:<userId>_<userId>"
+	local channel = message.TextChannel
+	local a, b = string.match(channel and channel.Name or "", "^RBXWhisper:(%d+)_(%d+)$")
+	if a then
+		local otherId = tonumber(a) == source.UserId and tonumber(b) or tonumber(a)
+		local other = Players:GetPlayerByUserId(otherId)
+		task.defer(onWhisper, name, other and other.Name or tostring(otherId), message.Text)
+		return
+	end
+
 	-- deferred so a UI error can never break the game's chat
-	task.defer(onChat, p and p.Name or source.Name, message.Text)
+	if not serverFeed then
+		task.defer(onChat, name, message.Text)
+	end
 end
 
 local function currentCallback()
