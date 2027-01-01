@@ -281,6 +281,7 @@ local UNPUNISH = {"unblind", "unfreeze", "unmute", "tospawn"}
 local MAX_LOOP_TIMES = 50
 
 local custom = {}
+local customOn = {punish = true, loop = true} -- chat triggers, switched in the Custom tab
 local loops = {} -- [sender userId] = token of the running loop
 
 -- same rules for normal relay and looped commands; returns the text to send or nil
@@ -405,7 +406,7 @@ local function runOwnCustom(text)
 	end
 	local cmd = (args[1] or ""):lower()
 	local counts = CUSTOM_WORDS[cmd]
-	if not counts or not counts[#args] then
+	if not counts or not counts[#args] or customOn[cmd] == false then
 		return false
 	end
 	if not containsBanned(args) then
@@ -1999,37 +2000,101 @@ do
 	make("UIListLayout", {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder}, page)
 
 	local order = 0
-	local function box(placeholder)
+	local function nextOrder()
 		order += 1
-		return textBox(placeholder, {Size = UDim2.new(1, -6, 0, 30), LayoutOrder = order}, page)
+		return order
 	end
-	local function act(text, color, fn)
-		order += 1
+	local function label(text, color, parent)
+		return textLabel({
+			Text = text,
+			Size = UDim2.new(1, -6, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			TextColor3 = color,
+			TextSize = 11,
+			TextWrapped = true,
+			LayoutOrder = nextOrder(),
+		}, parent)
+	end
+
+	-- one command: active button + arrow, arrow label, info, hidden manual controls
+	local function section(key, title, manualName, info)
+		local row = make("Frame", {
+			Size = UDim2.new(1, -6, 0, 32),
+			BackgroundTransparency = 1,
+			LayoutOrder = nextOrder(),
+		}, page)
+		local active = button({
+			Size = UDim2.new(1, -42, 1, 0),
+			BackgroundColor3 = C.green,
+		}, row)
+		local arrow = button({
+			Text = "▶",
+			Size = UDim2.fromOffset(36, 32),
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.fromScale(1, 0),
+		}, row)
+		label("tap/click here to manually " .. manualName .. "  (the arrow)", C.muted, page)
+		label("ℹ️ " .. info, WHITE, page)
+
+		local panel = make("Frame", {
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			Visible = false,
+			LayoutOrder = nextOrder(),
+		}, page)
+		make("UIListLayout", {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder}, panel)
+
+		local function paint()
+			active.Text = title .. (customOn[key] and ": ACTIVE" or ": OFF")
+			active.BackgroundColor3 = customOn[key] and C.green or C.red
+		end
+		paint()
+		active.Activated:Connect(function()
+			customOn[key] = not customOn[key]
+			paint()
+		end)
+		arrow.Activated:Connect(function()
+			panel.Visible = not panel.Visible
+			arrow.Text = panel.Visible and "▼" or "▶"
+		end)
+		return panel
+	end
+
+	local function box(placeholder, panel)
+		return textBox(placeholder, {Size = UDim2.new(1, -6, 0, 30), LayoutOrder = nextOrder()}, panel)
+	end
+	local function act(text, color, panel, fn)
 		local b = button({
 			Text = text,
 			Size = UDim2.new(1, -6, 0, 30),
 			BackgroundColor3 = color,
-			LayoutOrder = order,
-		}, page)
+			LayoutOrder = nextOrder(),
+		}, panel)
 		b.Activated:Connect(function()
 			say(fn() and (text .. ": ok") or (text .. ": check the fields"), 2)
 		end)
 	end
 
-	local targetBox = box("target (username or display name)")
-	act("Punish", C.red, function()
-		return custom.punish(lp, {"punish", targetBox.Text})
+	local punishPanel = section("punish", "Punish cmd", "punish",
+		'Chat: "punish james" = freeze, blind, mute, glitch. "unpunish james" or "relieve james" = unblind, unfreeze, unmute, tospawn. Only you can use it. Unpunish works even when OFF.')
+	local punishTarget = box("target (username or display name)", punishPanel)
+	act("Punish", C.red, punishPanel, function()
+		return custom.punish(lp, {"punish", punishTarget.Text})
 	end)
-	act("Unpunish", C.green, function()
-		return custom.unpunish(lp, {"unpunish", targetBox.Text})
+	act("Unpunish", C.green, punishPanel, function()
+		return custom.unpunish(lp, {"unpunish", punishTarget.Text})
 	end)
 
-	local loopCmd = box("loop command (e.g. boombox)")
-	local loopAmount = box("amount (optional)")
-	local loopTimes = box("times (1-" .. MAX_LOOP_TIMES .. ")")
-	local loopSpeed = box("speed (0.00-10 per second)")
-	act("Start loop", C.accent, function()
-		local args = {"loop", (loopCmd.Text:gsub("[^%w]", "")), targetBox.Text}
+	local loopPanel = section("loop", "Loop cmd", "loop",
+		'Chat: "loop boombox james 7 1.2" = command, target, times (max ' .. MAX_LOOP_TIMES .. '), speed per second (0-10, 0 = normal delay). "unloop" stops it, even when OFF.')
+	local loopCmd = box("loop command (e.g. boombox)", loopPanel)
+	local loopTarget = box("target (username or display name)", loopPanel)
+	local loopAmount = box("amount (optional)", loopPanel)
+	local loopTimes = box("times (1-" .. MAX_LOOP_TIMES .. ")", loopPanel)
+	local loopSpeed = box("speed (0.00-10 per second)", loopPanel)
+	act("Start loop", C.accent, loopPanel, function()
+		local args = {"loop", (loopCmd.Text:gsub("[^%w]", "")), loopTarget.Text}
 		if loopAmount.Text ~= "" then
 			table.insert(args, loopAmount.Text)
 		end
@@ -2037,7 +2102,7 @@ do
 		table.insert(args, loopSpeed.Text)
 		return not containsBanned(args) and custom.loop(lp, args)
 	end)
-	act("Stop all loops", C.red, function()
+	act("Stop all loops", C.red, loopPanel, function()
 		return custom.unloop(lp)
 	end)
 end
