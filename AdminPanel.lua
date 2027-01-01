@@ -577,7 +577,7 @@ local lockBtn = button({
 }, inner)
 
 -- tabs
-local TAB_NAMES = {"Logs", "Relay", "Tap", "Cmds"}
+local TAB_NAMES = {"Logs", "Find", "Relay", "Tap", "Cmds"}
 local tabBar = make("Frame", {
 	Size = UDim2.new(1, 0, 0, 28),
 	Position = UDim2.fromOffset(0, 32),
@@ -691,12 +691,84 @@ end)
 -- LOGS TAB: behavior log (;commands) + chat spy
 ---------------------------------------------------------------------
 local logs = {}
+local copyState = {} -- per box: on/off, hint, fallback text box
 local lineCounter = 0
+local HINT = "hold tap or right click to copy the text"
+local DARK = Color3.fromRGB(20, 20, 28)
 
-local function logColumn(title, side, parent)
+-- two-step warning before a box's history is deleted
+local confirm = make("TextButton", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = DARK,
+	BackgroundTransparency = 0.08,
+	Text = "",
+	AutoButtonColor = false,
+	Visible = false,
+	ZIndex = 20,
+}, content)
+round(confirm, 12)
+
+local confirmText = textLabel({
+	Size = UDim2.new(1, -20, 1, -54),
+	Position = UDim2.fromOffset(10, 6),
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Center,
+	TextSize = 13,
+	ZIndex = 21,
+}, confirm)
+
+local function choice(text, color, x)
+	return button({
+		Text = text,
+		Size = UDim2.new(0.4, 0, 0, 34),
+		Position = UDim2.new(x, 0, 1, -44),
+		BackgroundColor3 = color,
+		BackgroundTransparency = 0,
+		ZIndex = 22,
+	}, confirm)
+end
+local yesBtn = choice("Yes", Color3.fromRGB(40, 167, 69), 0.07)
+local noBtn = choice("No", Color3.fromRGB(220, 53, 69), 0.53)
+
+local confirmStep, confirmName, confirmAction = 0, "", nil
+
+local function askClear(name, action)
+	confirmStep, confirmName, confirmAction = 1, name, action
+	confirmText.Text = "are you sure about deleting the whole chat history? 🤨"
+	confirm.Visible = true
+end
+
+yesBtn.Activated:Connect(function()
+	if confirmStep == 1 then
+		confirmStep = 2
+		confirmText.Text = "are you really really sure about this? Deleting this means the whole "
+			.. confirmName .. " chat history will be wiped and will never be returned again😔"
+	elseif confirmStep == 2 then
+		confirmStep = 0
+		confirm.Visible = false
+		confirmAction()
+	end
+end)
+
+noBtn.Activated:Connect(function()
+	confirmStep = 0
+	confirm.Visible = false
+end)
+
+local history = {} -- {box, name, display, rich, text}, searched by the Find tab
+local onCleared -- set once the Find tab exists
+
+local function wipe(scroll)
+	for _, l in logs[scroll] do
+		l:Destroy()
+	end
+	logs[scroll] = {}
+	copyState[scroll].box.Visible = false
+end
+
+local function logColumn(title, parent, top)
+	top = top or 0
 	local col = make("Frame", {
-		Size = UDim2.new(0.5, -3, 1, 0),
-		Position = side == 0 and UDim2.new(0, 0, 0, 0) or UDim2.new(0.5, 3, 0, 0),
 		BackgroundColor3 = WHITE,
 		BackgroundTransparency = 0.92,
 	}, parent)
@@ -705,10 +777,11 @@ local function logColumn(title, side, parent)
 
 	textLabel({
 		Text = title,
-		Size = UDim2.new(1, -56, 0, 22),
+		Size = UDim2.new(1, -118, 0, 22),
 		Position = UDim2.fromOffset(8, 2),
 		Font = Enum.Font.GothamBold,
-		TextSize = 11,
+		TextSize = 10,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, col)
 
 	local clear = button({
@@ -719,9 +792,17 @@ local function logColumn(title, side, parent)
 		TextSize = 10,
 	}, col)
 
+	local copyBtn = button({
+		Text = "Copy: OFF",
+		Size = UDim2.fromOffset(58, 18),
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -53, 0, 4),
+		TextSize = 9,
+	}, col)
+
 	local scroll = make("ScrollingFrame", {
-		Size = UDim2.new(1, -8, 1, -28),
-		Position = UDim2.fromOffset(4, 26),
+		Size = UDim2.new(1, -8, 1, -28 - top),
+		Position = UDim2.fromOffset(4, 26 + top),
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		ScrollBarThickness = 3,
@@ -730,98 +811,153 @@ local function logColumn(title, side, parent)
 	}, col)
 	make("UIListLayout", {Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder}, scroll)
 
+	local hint = textLabel({
+		Text = HINT,
+		Size = UDim2.new(1, -16, 0, 22),
+		Position = UDim2.fromOffset(8, 22 + top),
+		TextSize = 9,
+		TextWrapped = true,
+		Visible = false,
+	}, col)
+
+	-- fallback when there's no clipboard function: a box you can select and copy from
+	local box = make("TextBox", {
+		Size = UDim2.new(1, -8, 1, -28 - top),
+		Position = UDim2.fromOffset(4, 26 + top),
+		BackgroundColor3 = DARK,
+		TextColor3 = WHITE,
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		TextWrapped = true,
+		TextEditable = false,
+		ClearTextOnFocus = false,
+		Visible = false,
+		ZIndex = 5,
+	}, col)
+	box.FocusLost:Connect(function()
+		box.Visible = false
+	end)
+
+	local state = {on = false, hint = hint, box = box}
+	copyState[scroll] = state
+
+	copyBtn.Activated:Connect(function()
+		state.on = not state.on
+		copyBtn.Text = state.on and "Copy: ON" or "Copy: OFF"
+		hint.Visible = state.on
+		scroll.Position = UDim2.fromOffset(4, (state.on and 46 or 26) + top)
+		scroll.Size = UDim2.new(1, -8, 1, (state.on and -48 or -28) - top)
+		if not state.on then
+			box.Visible = false
+		end
+	end)
+
 	logs[scroll] = {}
 	clear.Activated:Connect(function()
-		for _, l in logs[scroll] do
-			l:Destroy()
-		end
-		logs[scroll] = {}
+		askClear(title, function()
+			wipe(scroll)
+			onCleared(scroll)
+		end)
 	end)
 
 	return scroll
 end
 
-local cmdScroll = logColumn("Behavior logs  ( ; )", 0, pages.Logs)
-local spyScroll = logColumn("Chat spy", 1, pages.Logs)
-local chatScroll = logColumn("Chat logs", 0, pages.Logs)
+-- normal chat on top, behavior logs and PM spy side by side under it
+local chatScroll = logColumn("Chat logs", pages.Logs)
+local cmdScroll = logColumn("Behavior ( ; )", pages.Logs)
+local spyScroll = logColumn("Chat spy (PM)", pages.Logs)
 
--- normal chat on top, the other two side by side under it
 chatScroll.Parent.Size = UDim2.new(1, 0, 0.46, -3)
 for side, scroll in {cmdScroll, spyScroll} do
 	scroll.Parent.Size = UDim2.new(0.5, -3, 0.54, -3)
 	scroll.Parent.Position = UDim2.new((side - 1) * 0.5, (side - 1) * 3, 0.46, 3)
 end
 
-local copyOn = false
-local copyBtn = button({
-	Text = "Copy: OFF",
-	Size = UDim2.fromOffset(66, 18),
-	AnchorPoint = Vector2.new(1, 0),
-	Position = UDim2.new(1, -54, 0, 4),
-	TextSize = 10,
-}, chatScroll.Parent)
-
-local copyHint = textLabel({
-	Text = "hold tap or right click to copy the text",
-	Size = UDim2.new(1, -16, 0, 14),
-	Position = UDim2.fromOffset(8, 24),
-	TextSize = 10,
-	Visible = false,
-}, chatScroll.Parent)
-
--- fallback when there's no clipboard function: a box you can select and copy from
-local copyBox = make("TextBox", {
-	Size = UDim2.new(1, -8, 1, -28),
-	Position = UDim2.fromOffset(4, 26),
-	BackgroundColor3 = Color3.fromRGB(20, 20, 28),
-	TextColor3 = WHITE,
-	Font = Enum.Font.Gotham,
-	TextSize = 12,
-	TextWrapped = true,
-	TextEditable = false,
-	ClearTextOnFocus = false,
-	Visible = false,
-	ZIndex = 5,
-}, chatScroll.Parent)
-
-copyBox.FocusLost:Connect(function()
-	copyBox.Visible = false
-end)
-
-copyBtn.Activated:Connect(function()
-	copyOn = not copyOn
-	copyBtn.Text = copyOn and "Copy: ON" or "Copy: OFF"
-	copyHint.Visible = copyOn
-	chatScroll.Position = UDim2.fromOffset(4, copyOn and 40 or 26)
-	chatScroll.Size = UDim2.new(1, -8, 1, copyOn and -42 or -28)
-	if not copyOn then
-		copyBox.Visible = false
-	end
-end)
-
-local function copyText(text)
-	if not copyOn then
-		return
-	end
-	if setclipboard and pcall(setclipboard, text) then
-		copyHint.Text = "copied!"
-		task.delay(1.5, function()
-			copyHint.Text = "hold tap or right click to copy the text"
-		end)
-	else
-		copyBox.Text = text
-		copyBox.Visible = true
-		copyBox:CaptureFocus()
-		copyBox.SelectionStart = 1
-		copyBox.CursorPosition = #text + 1
-	end
-end
-
 local function esc(s)
 	return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"))
 end
 
-local function addLine(scroll, rich)
+local function copyText(state, text)
+	if setclipboard and pcall(setclipboard, text) then
+		state.hint.Text = "copied!"
+		task.delay(1.5, function()
+			state.hint.Text = HINT
+		end)
+	else
+		state.box.Text = text
+		state.box.Visible = true
+		state.box:CaptureFocus()
+		state.box.SelectionStart = 1
+		state.box.CursorPosition = #text + 1
+	end
+end
+
+-- while a line is being pressed or hovered in copy mode it becomes a white oval with dark text
+local function makeCopyable(line, state, value)
+	local rich = line.Text
+	local token = 0
+
+	local function restore()
+		line.RichText = true
+		line.Text = rich
+		line.TextColor3 = WHITE
+		line.BackgroundTransparency = 1
+	end
+
+	local function highlight()
+		if not state.on then
+			return
+		end
+		token += 1
+		if line.RichText then
+			local plain = line.ContentText
+			line.RichText = false
+			line.Text = plain
+		end
+		line.TextColor3 = DARK
+		line.BackgroundTransparency = 0
+	end
+
+	local function release(delay)
+		local mine = token
+		task.delay(delay, function()
+			if token == mine then
+				restore()
+			end
+		end)
+	end
+
+	line.Active = true
+	line.MouseEnter:Connect(highlight)
+	line.MouseLeave:Connect(function()
+		release(0)
+	end)
+	line.InputBegan:Connect(function(input)
+		local t = input.UserInputType
+		if t == Enum.UserInputType.Touch then
+			highlight()
+			release(2) -- scrolling can swallow the release event
+		elseif t == Enum.UserInputType.MouseButton2 and state.on then
+			highlight()
+			copyText(state, value)
+		end
+	end)
+	line.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch then
+			release(0.4)
+		end
+	end)
+	line.TouchLongPress:Connect(function(_, pressState)
+		if pressState == Enum.UserInputState.Begin and state.on then
+			highlight()
+			copyText(state, value)
+			release(1)
+		end
+	end)
+end
+
+local function addLine(scroll, rich, value)
 	local list = logs[scroll]
 	local atBottom = scroll.CanvasPosition.Y >= scroll.AbsoluteCanvasSize.Y - scroll.AbsoluteSize.Y - 10
 
@@ -829,6 +965,7 @@ local function addLine(scroll, rich)
 	local l = make("TextLabel", {
 		Size = UDim2.new(1, -6, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = WHITE,
 		BackgroundTransparency = 1,
 		RichText = true,
 		Text = rich,
@@ -840,6 +977,9 @@ local function addLine(scroll, rich)
 		TextYAlignment = Enum.TextYAlignment.Top,
 		LayoutOrder = lineCounter,
 	}, scroll)
+	round(l, 11)
+	make("UIPadding", {PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6)}, l)
+	makeCopyable(l, copyState[scroll], value)
 
 	table.insert(list, l)
 	if #list > LOG_MAX then
@@ -852,38 +992,94 @@ local function addLine(scroll, rich)
 			scroll.CanvasPosition = Vector2.new(0, scroll.AbsoluteCanvasSize.Y)
 		end)
 	end
-	return l
+end
+
+---------------------------------------------------------------------
+-- FIND TAB: every saved message of one player
+---------------------------------------------------------------------
+local findScroll = logColumn("Overall player chat", pages.Find, 30)
+findScroll.Parent.Size = UDim2.fromScale(1, 1)
+
+local search = make("TextBox", {
+	Size = UDim2.new(1, -12, 0, 26),
+	Position = UDim2.fromOffset(6, 26),
+	BackgroundColor3 = DARK,
+	TextColor3 = WHITE,
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	Text = "",
+	PlaceholderText = "username or display name",
+	ClearTextOnFocus = false,
+}, findScroll.Parent)
+round(search, 10)
+
+local function query()
+	return (search.Text:lower():gsub("^[%s@]+", ""):gsub("%s+$", ""))
+end
+
+local function matches(entry, q)
+	return q ~= "" and (entry.name:lower():sub(1, #q) == q or entry.display:lower():sub(1, #q) == q)
+end
+
+local function refreshFind()
+	wipe(findScroll)
+	local q = query()
+	local found = {}
+	for i = #history, 1, -1 do
+		if #found >= LOG_MAX then
+			break
+		end
+		if matches(history[i], q) then
+			table.insert(found, history[i])
+		end
+	end
+	for i = #found, 1, -1 do
+		addLine(findScroll, found[i].rich, found[i].text)
+	end
+end
+search:GetPropertyChangedSignal("Text"):Connect(refreshFind)
+
+onCleared = function(scroll)
+	if scroll == findScroll then
+		table.clear(history)
+		return
+	end
+	for i = #history, 1, -1 do
+		if history[i].box == scroll then
+			table.remove(history, i)
+		end
+	end
+	refreshFind()
+end
+
+local function record(box, name, rich, text)
+	local p = Players:FindFirstChild(name)
+	local entry = {box = box, name = name, display = p and p.DisplayName or name, rich = rich, text = text}
+	table.insert(history, entry)
+	if #history > 1000 then
+		table.remove(history, 1)
+	end
+	addLine(box, rich, text)
+	if matches(entry, query()) then
+		addLine(findScroll, rich, text)
+	end
 end
 
 local function onChat(name, text)
 	text = text:sub(1, 200)
+	if not text:find("%S") then
+		return
+	end
 	local stamp = '<font color="#9aa8ff">' .. os.date("%H:%M") .. "</font> <b>" .. esc(name) .. "</b>: "
 
-	if not text:find("%S") then -- empty or only spaces: the game removed it
-		addLine(spyScroll, stamp .. '<font color="#ff8a8a">(hidden by the game)</font>')
-	elseif text:sub(1, 1) == ";" then
-		local line = stamp .. '<font color="#ffd479">' .. esc(text) .. "</font>"
-		addLine(spyScroll, line)
-		addLine(cmdScroll, line)
+	if text:sub(1, 1) == ";" then
+		record(cmdScroll, name, stamp .. '<font color="#ffd479">' .. esc(text) .. "</font>", text)
 		if not (isOpen and currentTab == "Logs") then
 			unread = true
 			refreshBadges()
 		end
 	else
-		addLine(spyScroll, stamp .. esc(text))
-
-		local line = addLine(chatScroll, stamp .. esc(text))
-		line.Active = true
-		line.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton2 then
-				copyText(text)
-			end
-		end)
-		line.TouchLongPress:Connect(function(_, state)
-			if state == Enum.UserInputState.Begin then
-				copyText(text)
-			end
-		end)
+		record(chatScroll, name, stamp .. esc(text), text)
 	end
 end
 
@@ -892,7 +1088,7 @@ local function onWhisper(sender, receiver, text)
 	local stamp = '<font color="#9aa8ff">' .. os.date("%H:%M") .. "</font> [PM] "
 	local from = '<font color="#ffffff"><b>' .. esc(sender) .. "</b></font>"
 	local to = '<stroke color="#ffffff" thickness="1"><font color="#000000"><b>' .. esc(receiver) .. "</b></font></stroke>"
-	addLine(spyScroll, stamp .. from .. " to " .. to .. ": " .. esc(text:sub(1, 200)))
+	record(spyScroll, sender, stamp .. from .. " to " .. to .. ": " .. esc(text:sub(1, 200)), text)
 end
 
 -- The game's chat script blanks ";" messages inside OnIncomingMessage, so MessageReceived
