@@ -134,6 +134,55 @@ local function removeBannedWords(set)
 end
 
 ---------------------------------------------------------------------
+-- SAVING (a file in your executor's workspace folder)
+---------------------------------------------------------------------
+local HttpService = game:GetService("HttpService")
+local SAVE_FILE = "AdminPanel_save.json"
+local canSave = writefile ~= nil and readfile ~= nil and isfile ~= nil
+local saveBlocked = false -- set when an old save can't be read, so it isn't overwritten
+
+local function saveData()
+	if not canSave or saveBlocked then
+		return
+	end
+	local ids = {}
+	for id in bannedUsers do
+		table.insert(ids, tostring(id))
+	end
+	local ok, err = pcall(function()
+		writefile(SAVE_FILE, HttpService:JSONEncode({blacklist = ids, commands = bannedList}))
+	end)
+	if not ok then
+		warn("[AdminPanel] could not save:", err)
+	end
+end
+
+if canSave and isfile(SAVE_FILE) then
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(readfile(SAVE_FILE))
+	end)
+	if ok and type(data) == "table" then
+		for _, id in data.blacklist or {} do
+			if tonumber(id) then
+				bannedUsers[tonumber(id)] = true
+			end
+		end
+		if type(data.commands) == "table" then
+			bannedList = {}
+			for _, w in data.commands do
+				table.insert(bannedList, normWord(w))
+			end
+			rebuildSet()
+		end
+	else
+		saveBlocked = true
+		warn("[AdminPanel] the save file is unreadable, so nothing will be overwritten")
+	end
+elseif not canSave then
+	warn("[AdminPanel] this executor can't save files, so lists reset when you leave")
+end
+
+---------------------------------------------------------------------
 -- HELPERS
 ---------------------------------------------------------------------
 local function containsBanned(words)
@@ -736,8 +785,12 @@ local function onChat(name, text)
 	text = text:sub(1, 200)
 	local stamp = '<font color="#9aa8ff">' .. os.date("%H:%M") .. "</font> <b>" .. esc(name) .. "</b>: "
 
-	if text:sub(1, 1) == ";" then
-		addLine(cmdScroll, stamp .. '<font color="#ffd479">' .. esc(text) .. "</font>")
+	if not text:find("%S") then -- empty or only spaces: the game removed it
+		addLine(spyScroll, stamp .. '<font color="#ff8a8a">(hidden by the game)</font>')
+	elseif text:sub(1, 1) == ";" then
+		local line = stamp .. '<font color="#ffd479">' .. esc(text) .. "</font>"
+		addLine(spyScroll, line)
+		addLine(cmdScroll, line)
 		if not (isOpen and currentTab == "Logs") then
 			unread = true
 			refreshBadges()
@@ -745,6 +798,70 @@ local function onChat(name, text)
 	else
 		addLine(spyScroll, stamp .. esc(text))
 	end
+end
+
+-- The game's chat script blanks ";" messages inside OnIncomingMessage, so MessageReceived
+-- and Chatted only get " ". The original text has to be read inside that callback.
+local serverFeed = false
+local seenIds, seenOrder = {}, {}
+
+local function spy(message)
+	local source = message.TextSource
+	if serverFeed or not source or message.Status ~= Enum.TextChatMessageStatus.Success then
+		return
+	end
+	local id = message.MessageId
+	if seenIds[id] then
+		return
+	end
+	seenIds[id] = true
+	table.insert(seenOrder, id)
+	if #seenOrder > 200 then
+		seenIds[table.remove(seenOrder, 1)] = nil
+	end
+
+	local p = Players:GetPlayerByUserId(source.UserId)
+	-- deferred so a UI error can never break the game's chat
+	task.defer(onChat, p and p.Name or source.Name, message.Text)
+end
+
+local function currentCallback()
+	if not getcallbackvalue then
+		return false, nil
+	end
+	return pcall(getcallbackvalue, TextChatService, "OnIncomingMessage")
+end
+
+local chatHook
+local function hookChat()
+	local _, original = currentCallback()
+	if type(original) ~= "function" then
+		original = nil
+	end
+	chatHook = function(message)
+		spy(message)
+		if original then
+			return original(message)
+		end
+		return nil
+	end
+	TextChatService.OnIncomingMessage = chatHook
+end
+hookChat()
+
+if currentCallback() then
+	-- the game's script may set its callback after this one; wrap it again if it does
+	task.spawn(function()
+		while gui.Parent do
+			task.wait(2)
+			local ok, active = currentCallback()
+			if ok and active ~= chatHook then
+				hookChat()
+			end
+		end
+	end)
+else
+	warn("[AdminPanel] can't read the game's chat callback: its chat effects are off while this runs")
 end
 
 ---------------------------------------------------------------------
@@ -770,16 +887,16 @@ relayToggle.Activated:Connect(function()
 end)
 
 textLabel({
-	Text = "Ban players from all commands",
+	Text = "Blacklisted players can't use any commands",
 	Size = UDim2.new(1, 0, 0, 16),
-	Position = UDim2.fromOffset(2, 42),
+	Position = UDim2.fromOffset(2, 76),
 	TextColor3 = C.muted,
 	TextSize = 11,
 }, relayPage)
 
 local playerList = make("ScrollingFrame", {
-	Size = UDim2.new(1, 0, 1, -62),
-	Position = UDim2.fromOffset(0, 62),
+	Size = UDim2.new(1, 0, 1, -94),
+	Position = UDim2.fromOffset(0, 94),
 	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
 	ScrollBarThickness = 3,
@@ -813,14 +930,14 @@ local function addPlayerRow(userId, text)
 
 	local nameLabel = textLabel({
 		Text = text,
-		Size = UDim2.new(1, -78, 1, 0),
+		Size = UDim2.new(1, -94, 1, 0),
 		Position = UDim2.fromOffset(10, 0),
 		TextSize = 12,
 		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, row)
 
 	local b = button({
-		Size = UDim2.fromOffset(62, 24),
+		Size = UDim2.fromOffset(78, 24),
 		AnchorPoint = Vector2.new(1, 0.5),
 		Position = UDim2.new(1, -5, 0.5, 0),
 		TextSize = 12,
@@ -828,7 +945,7 @@ local function addPlayerRow(userId, text)
 
 	local function paint()
 		local isBanned = bannedUsers[userId]
-		b.Text = isBanned and "Unban" or "Ban"
+		b.Text = isBanned and "Remove" or "Blacklist"
 		b.BackgroundColor3 = isBanned and C.green or C.red
 		b.BackgroundTransparency = 0.2
 	end
@@ -840,6 +957,7 @@ local function addPlayerRow(userId, text)
 		if banSet then
 			banSet:FireServer(userId, bannedUsers[userId] == true)
 		end
+		saveData()
 	end)
 
 	return nameLabel
@@ -868,6 +986,58 @@ local function rebuildPlayers()
 		end
 	end
 end
+
+-- blacklist someone by username or user ID, even if they aren't in the server
+local blackBox = textBox("username or user ID", {
+	Size = UDim2.new(1, -92, 0, 30),
+	Position = UDim2.fromOffset(0, 42),
+}, relayPage)
+
+local blackBtn = button({
+	Text = "Blacklist",
+	Size = UDim2.fromOffset(84, 30),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, 0, 0, 42),
+	BackgroundColor3 = C.red,
+}, relayPage)
+
+local function addBlacklist()
+	local typed = blackBox.Text:gsub("[%s@]", "")
+	if typed == "" then
+		say("Type a username or user ID", 2)
+		return
+	end
+	local id = tonumber(typed)
+	if not id then
+		local ok, found = pcall(function()
+			return Players:GetUserIdFromNameAsync(typed)
+		end)
+		id = ok and found or nil
+	end
+	if not id or id <= 0 or id % 1 ~= 0 then
+		say("Player not found: " .. typed, 2.5)
+		return
+	end
+	if id == lp.UserId then
+		say("That's you", 2)
+		return
+	end
+	bannedUsers[id] = true
+	if banSet then
+		banSet:FireServer(id, true)
+	end
+	saveData()
+	blackBox.Text = ""
+	say("Blacklisted: " .. typed, 2)
+	rebuildPlayers()
+end
+
+blackBtn.Activated:Connect(addBlacklist)
+blackBox.FocusLost:Connect(function(enterPressed)
+	if enterPressed then
+		addBlacklist()
+	end
+end)
 
 Players.PlayerAdded:Connect(rebuildPlayers)
 Players.PlayerRemoving:Connect(function()
@@ -1164,6 +1334,7 @@ local function rebuildChips()
 end
 
 local function saveCmds()
+	saveData()
 	if cmdSet then
 		cmdSet:FireServer(bannedList)
 	end
@@ -1250,19 +1421,11 @@ task.spawn(function()
 		warn("[AdminPanel] BanStore script not found. Lists won't be saved and the Logs tab uses client chat only.")
 	end
 
-	-- logs: server feed (shows silent ; commands too) or plain client chat as a fallback
+	-- the BanStore server feed sees hidden commands too, so it replaces client chat
 	if logRemote then
+		serverFeed = true
 		logRemote.OnClientEvent:Connect(function(_, name, text)
 			onChat(name, text)
-		end)
-	else
-		TextChatService.MessageReceived:Connect(function(message)
-			local source = message.TextSource
-			if not source then
-				return
-			end
-			local p = Players:GetPlayerByUserId(source.UserId)
-			onChat(p and p.Name or "?", message.Text)
 		end)
 	end
 
@@ -1274,6 +1437,7 @@ task.spawn(function()
 			for id in saved do
 				bannedUsers[tonumber(id)] = true
 			end
+			saveData()
 			rebuildPlayers()
 		end
 	end
@@ -1292,6 +1456,7 @@ task.spawn(function()
 			end
 			rebuildSet()
 			rebuildChips()
+			saveData()
 			if DEBUG then
 				print("[AdminPanel] loaded saved command list:", #bannedList)
 			end
