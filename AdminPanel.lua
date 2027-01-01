@@ -1,6 +1,6 @@
 -- AdminPanel (LocalScript)
 -- Put this in StarterPlayer > StarterPlayerScripts.
--- Glass menu: round button at the top-left opens a centered, resizable window.
+-- Glass menu: animated GIF button on the left opens a centered, resizable window.
 -- Tabs: Logs (live logs, find player), Relay (relay, command words), Tap, Custom.
 -- Needs BanStore (server) for saving lists and for the Logs feed.
 
@@ -576,20 +576,50 @@ local function blurTo(size)
 	end
 end
 
-local toggleBtn = make("TextButton", {
-	Text = "⚙",
-	Size = UDim2.fromOffset(34, 34),
-	Position = UDim2.fromOffset(3, 50),
-	BackgroundColor3 = C.tint,
-	BackgroundTransparency = 0.3,
-	TextColor3 = WHITE,
-	TextSize = 18,
-	Font = Enum.Font.GothamBold,
-	AutoButtonColor = false,
+local toggleBtn = make("ImageButton", {
+	BackgroundTransparency = 1,
+	Size = UDim2.fromOffset(64, 64),
+	Position = UDim2.new(0, 10, 0.35, 0),
 	ZIndex = 20,
 }, gui)
-round(toggleBtn, 17)
-stroke(toggleBtn, 0.55, 1.2)
+
+do -- animated GIF on the open/close button
+	local GIF_FRAMES = {
+		123089536447912, 77966849006262, 90706650878370, 87002259636969, 73799754178855,
+		83361462447775, 113560632323038, 74874525195300, 77639325360663, 120239050671655,
+		87861790075699, 72838679960908, 125791204314566, 132884455715170, 103589767647425,
+		107342924200659, 130362262712010,
+	}
+	local FRAME_TIME = 0.08 -- seconds per frame; lower is faster
+
+	-- one image per frame, so it doesn't flicker while switching
+	local frames = {}
+	for i, id in ipairs(GIF_FRAMES) do
+		frames[i] = make("ImageLabel", {
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			ScaleType = Enum.ScaleType.Fit,
+			ImageTransparency = i == 1 and 0 or 0.999,
+			-- the thumbnail address works for both image IDs and decal IDs
+			Image = "rbxthumb://type=Asset&id=" .. id .. "&w=420&h=420",
+			ZIndex = 20,
+		}, toggleBtn)
+		round(frames[i], 12)
+	end
+
+	task.spawn(function()
+		local current = 1
+		while gui.Parent do
+			task.wait(FRAME_TIME)
+			local following = current % #frames + 1
+			if frames[following].IsLoaded then
+				frames[following].ImageTransparency = 0
+				frames[current].ImageTransparency = 0.999
+				current = following
+			end
+		end
+	end)
+end
 
 local dot = make("Frame", {
 	Size = UDim2.fromOffset(10, 10),
@@ -1964,50 +1994,56 @@ closeBtn.Activated:Connect(function()
 	setOpen(false)
 end)
 
--- the top-left button: tap = open/close, drag = move it somewhere else
-local dragging, dragMoved = false, false
-local dragStart, startPos = nil, nil
-
-toggleBtn.InputBegan:Connect(function(input)
-	local t = input.UserInputType
-	if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then
-		dragging = true
-		dragMoved = false
-		dragStart = Vector2.new(input.Position.X, input.Position.Y)
-		startPos = toggleBtn.Position
+-- the GIF button: tap = open/close, drag = move it (it stays inside the screen)
+do
+	local function place(x, y)
+		local limit = gui.AbsoluteSize - toggleBtn.AbsoluteSize
+		toggleBtn.Position = UDim2.fromOffset(math.clamp(x, 0, math.max(limit.X, 0)),
+			math.clamp(y, 0, math.max(limit.Y, 0)))
 	end
-end)
 
-UserInputService.InputChanged:Connect(function(input)
-	if not dragging then
-		return
-	end
-	local t = input.UserInputType
-	if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseMovement then
-		local d = Vector2.new(input.Position.X, input.Position.Y) - dragStart
-		if d.Magnitude > 8 then
-			dragMoved = true
+	gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() -- rotation or resize
+		local at = toggleBtn.AbsolutePosition - gui.AbsolutePosition
+		place(at.X, at.Y)
+	end)
+
+	local drag, start, origin, moved
+
+	toggleBtn.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch
+			or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			drag, start, origin, moved = input, input.Position, toggleBtn.AbsolutePosition - gui.AbsolutePosition, false
 		end
-		if dragMoved then
-			toggleBtn.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if not drag then
+			return
 		end
-	end
-end)
+		local mouseMove = drag.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == Enum.UserInputType.MouseMovement
+		if input ~= drag and not mouseMove then
+			return
+		end
+		local delta = input.Position - start
+		if delta.Magnitude > 8 then
+			moved = true
+		end
+		if moved then
+			place(origin.X + delta.X, origin.Y + delta.Y)
+		end
+	end)
 
-UserInputService.InputEnded:Connect(function(input)
-	local t = input.UserInputType
-	if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then
-		dragging = false
-	end
-end)
-
-toggleBtn.Activated:Connect(function()
-	if dragMoved then
-		dragMoved = false
-		return
-	end
-	setOpen(not isOpen)
-end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input ~= drag then
+			return
+		end
+		drag = nil
+		if not moved then
+			setOpen(not isOpen)
+		end
+	end)
+end
 
 ---------------------------------------------------------------------
 -- CUSTOM TAB
@@ -2186,5 +2222,5 @@ end
 showTab("Logs")
 
 if DEBUG then
-	print("[AdminPanel] ready. Tap the round button at the top-left.")
+	print("[AdminPanel] ready. Tap the GIF button on the left.")
 end
