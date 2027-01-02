@@ -260,6 +260,54 @@ end
 local queue = {}
 local sending = false
 
+---------------------------------------------------------------------
+-- SENDING: optionally hold The Arkenstone just long enough for the command
+---------------------------------------------------------------------
+local autoEquip = false
+local equipBusy = false
+local EQUIP_WAIT = 0.5 -- seconds; the value that worked in testing
+
+local function sendCommand(msg)
+	if not autoEquip then
+		general:SendAsync(msg)
+		return
+	end
+	while equipBusy do
+		task.wait(0.05) -- one at a time, so one command can't unequip another's stone
+	end
+	equipBusy = true
+
+	local ok, err = pcall(function()
+		local character = lp.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local backpack = lp:FindFirstChildOfClass("Backpack")
+		local stone = backpack and backpack:FindFirstChild("The Arkenstone")
+		if not (humanoid and stone) then
+			general:SendAsync(msg) -- already in your hand, or you don't have it
+			return
+		end
+
+		local previous = character:FindFirstChildOfClass("Tool")
+		humanoid:EquipTool(stone)
+		task.wait(EQUIP_WAIT)
+		local sent, sendErr = pcall(general.SendAsync, general, msg)
+		task.wait(EQUIP_WAIT)
+
+		if stone.Parent == character then
+			humanoid:UnequipTools()
+			if previous and previous.Parent == backpack then
+				humanoid:EquipTool(previous)
+			end
+		end
+		assert(sent, sendErr)
+	end)
+
+	equipBusy = false
+	if not ok then
+		error(err, 0)
+	end
+end
+
 local function enqueue(text)
 	table.insert(queue, text)
 	if sending then
@@ -270,7 +318,7 @@ local function enqueue(text)
 		while #queue > 0 do
 			local msg = table.remove(queue, 1)
 			local ok, err = pcall(function()
-				general:SendAsync(msg)
+				sendCommand(msg)
 			end)
 			if DEBUG then
 				print("[AdminPanel] sent:", msg, "| ok:", ok, err or "")
@@ -474,7 +522,7 @@ do
 				end
 				task.spawn(function()
 					local ok, err = pcall(function()
-						general:SendAsync(out)
+						sendCommand(out)
 					end)
 					if DEBUG then
 						print("[AdminPanel] loop sent:", out, "| ok:", ok, err or "")
@@ -2269,6 +2317,36 @@ do
 			say(fn() and (text .. ": ok") or (text .. ": check the fields"), 2)
 		end)
 	end
+
+	-- holds the stone only while a command is sent; it must be in your backpack
+	order += 1
+	local equipBtn = button({
+		Text = "Auto-equip Arkenstone: OFF",
+		Size = UDim2.new(1, -6, 0, 30),
+		BackgroundColor3 = C.red,
+		LayoutOrder = order,
+	}, page)
+	equipBtn.Activated:Connect(function()
+		autoEquip = not autoEquip
+		equipBtn.Text = "Auto-equip Arkenstone: " .. (autoEquip and "ON" or "OFF")
+		equipBtn.BackgroundColor3 = autoEquip and C.green or C.red
+	end)
+
+	order += 1
+	local ownCmd = textBox("your command, e.g. fly", {Size = UDim2.new(1, -6, 0, 30), LayoutOrder = order}, page)
+	order += 1
+	local runBtn = button({
+		Text = "Run my command",
+		Size = UDim2.new(1, -6, 0, 30),
+		BackgroundColor3 = C.accent,
+		LayoutOrder = order,
+	}, page)
+	runBtn.Activated:Connect(function()
+		local body = ownCmd.Text:gsub("^[%s;]+", "")
+		if body ~= "" then
+			enqueue(OUT_PREFIX .. body)
+		end
+	end)
 
 	local punishPanel = section("punish", "Punish cmd", "punish",
 		'Chat: "punish james" = freeze, blind, mute, glitch. "unpunish james" or "relieve james" = unblind, unfreeze, unmute, tospawn. Only you can use it. Unpunish works even when OFF.')
