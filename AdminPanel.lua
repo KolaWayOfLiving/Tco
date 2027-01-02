@@ -20,7 +20,7 @@ local ADMIN_USER_ID = 1424853412 -- your Roblox user ID
 local IN_PREFIX = "!"            -- what players type
 local OUT_PREFIX = ";"           -- "" = normal command, ";" = silent command
 local SEPARATOR = ", "           -- the game wants commas: fly, james, 50
-local COOLDOWN = 3               -- seconds per player
+local COOLDOWN = 1.5             -- seconds per player
 local SEND_DELAY = 1.5           -- seconds between messages you send
 local DEBUG = true               -- prints to the console (turn off later)
 local TEST_WITH_OWN_MESSAGES = true -- your own "!" messages work (for testing alone)
@@ -67,6 +67,14 @@ if lp.UserId ~= ADMIN_USER_ID then
 	end
 	return -- everyone else's client does nothing
 end
+
+-- run only once per join: a second execute would double every message and loop
+local sharedEnv = getgenv and getgenv() or _G
+if sharedEnv.AdminPanelRunning then
+	warn("[AdminPanel] already running; rejoin to load a new copy")
+	return
+end
+sharedEnv.AdminPanelRunning = true
 
 if DEBUG then
 	print("[AdminPanel] active for", lp.Name)
@@ -281,7 +289,7 @@ local UNPUNISH = {"unblind", "unfreeze", "unmute", "tospawn"}
 local MAX_LOOP_TIMES = 50
 
 local custom = {}
-local customOn = {punish = true, loop = true, execute = true, ghost = true, dj = true} -- chat triggers, switched in the Custom tab
+local customOn = {punish = true, loop = true, execute = true, ghost = true, dj = true, permanent = true} -- chat triggers, switched in the Custom tab
 local loops = {} -- [sender userId] = token of the running loop
 
 -- same rules for normal relay and looped commands; returns the text to send or nil
@@ -347,7 +355,68 @@ do
 		return true
 	end
 
-	-- loop <cmd> <target> [amount] <times> <speed>
+	-- permanent enlighten: re-send "enlighten" while the target doesn't have it.
+	-- "enlighten" gives The Arkenstone and turns the player's Arken attribute to true.
+	local ENLIGHTEN_ATTRIBUTE = "Arken"
+	local FAST_TRIES, CHECK_EVERY, SLOW_EVERY = 3, 5, 30
+	local keep = {} -- [target userId] = {tries, nextSend}
+
+	local function findTarget(sender, word)
+		local target = resolveTarget(sender, word)
+		for _, p in Players:GetPlayers() do
+			if cmdName(p) == target then
+				return p
+			end
+		end
+		return nil
+	end
+
+	-- permanent enlighten <target>
+	function custom.permanent(sender, args)
+		local p = args[2]:lower() == "enlighten" and findTarget(sender, args[3])
+		if not p then
+			return false
+		end
+		keep[p.UserId] = {tries = 0, nextSend = 0}
+		return true
+	end
+
+	-- stop enlighten <target>
+	function custom.stop(sender, args)
+		local p = args[2]:lower() == "enlighten" and findTarget(sender, args[3])
+		if not p then
+			return false
+		end
+		keep[p.UserId] = nil
+		return true
+	end
+
+	local function checkEnlightened()
+		for userId, state in keep do
+			local p = Players:GetPlayerByUserId(userId)
+			if not p then
+				continue -- applies again if they rejoin this server
+			end
+			local has = p:GetAttribute(ENLIGHTEN_ATTRIBUTE)
+			if has == true then
+				state.tries, state.nextSend = 0, 0
+			elseif has == false and os.clock() >= state.nextSend then
+				state.tries += 1
+				-- keeps trying, but slows down if the game keeps refusing
+				state.nextSend = os.clock() + (state.tries < FAST_TRIES and CHECK_EVERY or SLOW_EVERY) - 0.5
+				enqueue(OUT_PREFIX .. "enlighten" .. SEPARATOR .. cmdName(p))
+			end
+		end
+	end
+
+	task.spawn(function()
+		while true do
+			checkEnlightened()
+			task.wait(CHECK_EVERY)
+		end
+	end)
+
+	-- loop <cmd> <target> [amount] <times> <seconds until it loops again>
 	function custom.loop(sender, args)
 		local n = #args
 		if n ~= 5 and n ~= 6 then
@@ -355,15 +424,14 @@ do
 		end
 		local cmd, word = args[2]:lower(), args[3]
 		local amount = n == 6 and args[4] or nil
-		local times, speed = tonumber(args[n - 1]), tonumber(args[n])
-		if custom[cmd] or cmd == "unloop" or not times or not speed
-			or not (times >= 1) or not (speed >= 0) then
+		local times, every = tonumber(args[n - 1]), tonumber(args[n])
+		if custom[cmd] or cmd == "unloop" or not times or not every
+			or not (times >= 1) or not (every >= 0) then
 			return false
 		end
 		times = math.floor(math.min(times, MAX_LOOP_TIMES))
-		speed = math.min(speed, 10)
-		-- speed = commands per second; 0 = the normal send delay
-		local delay = speed > 0 and 1 / speed or SEND_DELAY
+		-- 0 = the normal send delay
+		local delay = every > 0 and math.clamp(every, 0.1, 3600) or SEND_DELAY
 
 		if not buildCommand(sender, cmd, word, amount) then
 			return false
@@ -419,6 +487,8 @@ local CUSTOM_WORDS = {
 	unpunish = {[2] = true},
 	relieve = {[2] = true},
 	relieved = {[2] = true},
+	permanent = {[3] = true},
+	stop = {[3] = true},
 	execute = {[2] = true},
 	ghost = {[2] = true},
 	dj = {[2] = true},
@@ -436,7 +506,8 @@ local function runOwnCustom(text)
 	if not counts or not counts[#args] or customOn[cmd] == false then
 		return false
 	end
-	if not containsBanned(args) then
+	local checked = (cmd == "permanent" or cmd == "stop") and {args[3]} or args
+	if not containsBanned(checked) then
 		custom[cmd](lp, args)
 	end
 	return true
@@ -2123,7 +2194,6 @@ do
 			AnchorPoint = Vector2.new(1, 0),
 			Position = UDim2.fromScale(1, 0),
 		}, row)
-		label("tap/click here to manually " .. manualName .. "  (the arrow)", C.muted, page)
 		local infoLabel = label("ℹ️ " .. info, WHITE, page)
 		infoLabel.Visible = false
 		local help = button({
@@ -2198,20 +2268,30 @@ do
 	simple("ghost", "Ghost cmd", 'Chat: "ghost james" = invisible, mute, fly and noclip on james.')
 	simple("dj", "DJ cmd", 'Chat: "dj james" = gives james gear 193769809.')
 
+	local keepPanel = section("permanent", "Permanent enlighten", "enlighten",
+		'Chat: "permanent enlighten james" keeps james enlightened while you are in the server. "stop enlighten james" stops it, even when OFF.')
+	local keepTarget = box("target (username or display name)", keepPanel)
+	act("Start enlighten", C.accent, keepPanel, function()
+		return custom.permanent(lp, {"permanent", "enlighten", keepTarget.Text})
+	end)
+	act("Stop enlighten", C.red, keepPanel, function()
+		return custom.stop(lp, {"stop", "enlighten", keepTarget.Text})
+	end)
+
 	local loopPanel = section("loop", "Loop cmd", "loop",
-		'Chat: "loop boombox james 7 1.2" = command, target, times (max ' .. MAX_LOOP_TIMES .. '), speed per second (0-10, 0 = normal delay). "unloop" stops it, even when OFF.')
+		'Chat: "loop boombox james 7 5" = command, target, times (max ' .. MAX_LOOP_TIMES .. '), loop again in 5 seconds (0 = 1.5 seconds). "unloop" stops it, even when OFF.')
 	local loopCmd = box("loop command (e.g. boombox)", loopPanel)
 	local loopTarget = box("target (username or display name)", loopPanel)
 	local loopAmount = box("amount (optional)", loopPanel)
 	local loopTimes = box("times (1-" .. MAX_LOOP_TIMES .. ")", loopPanel)
-	local loopSpeed = box("speed (0.00-10 per second)", loopPanel)
+	local loopEvery = box("loop again in (seconds)", loopPanel)
 	act("Start loop", C.accent, loopPanel, function()
 		local args = {"loop", (loopCmd.Text:gsub("[^%w]", "")), loopTarget.Text}
 		if loopAmount.Text ~= "" then
 			table.insert(args, loopAmount.Text)
 		end
 		table.insert(args, loopTimes.Text)
-		table.insert(args, loopSpeed.Text)
+		table.insert(args, loopEvery.Text)
 		return not containsBanned(args) and custom.loop(lp, args)
 	end)
 	act("Stop all loops", C.red, loopPanel, function()
