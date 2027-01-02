@@ -356,9 +356,9 @@ do
 	end
 
 	-- permanent enlighten: re-send "enlighten" while the target doesn't have it.
-	-- "enlighten" gives The Arkenstone and turns the player's Arken attribute to true.
-	local ENLIGHTEN_ATTRIBUTE = "Arken"
-	local FAST_TRIES, CHECK_EVERY, SLOW_EVERY = 3, 5, 30
+	-- "enlighten" gives The Arkenstone (a Tool) and turns the player's Arken attribute to true.
+	local STONE_NAME = "The Arkenstone"
+	local FAST_TRIES, CHECK_EVERY, RESEND_EVERY, SLOW_EVERY = 3, 0.5, 5, 30
 	local keep = {} -- [target userId] = {tries, nextSend}
 
 	local function findTarget(sender, word)
@@ -391,19 +391,42 @@ do
 		return true
 	end
 
+	local function stoneIn(container)
+		local item = container and container:FindFirstChild(STONE_NAME)
+		return item and item:IsA("Tool") and item or nil
+	end
+
+	-- Another player's Backpack is not visible to your client, only what they hold.
+	-- So once the stone is seen on them, it counts as theirs until they respawn or it shows up elsewhere.
+	local function hasStone(p, state)
+		local character = p.Character
+		if state.character ~= character then
+			state.character, state.stone = character, nil -- respawned
+		end
+		local held = stoneIn(character) or stoneIn(p:FindFirstChildOfClass("Backpack"))
+		if held then
+			state.stone = held
+			return true
+		end
+		if state.stone and state.stone.Parent ~= nil then
+			state.stone = nil -- dropped, or someone else is holding it
+		end
+		-- your own backpack is visible, so no remembering is needed for yourself
+		return p:GetAttribute("Arken") == true or (p ~= lp and state.stone ~= nil)
+	end
+
 	local function checkEnlightened()
 		for userId, state in keep do
 			local p = Players:GetPlayerByUserId(userId)
-			if not p then
-				continue -- applies again if they rejoin this server
+			if not p or not p.Character then
+				continue -- applies again when they are back
 			end
-			local has = p:GetAttribute(ENLIGHTEN_ATTRIBUTE)
-			if has == true then
+			if hasStone(p, state) then
 				state.tries, state.nextSend = 0, 0
-			elseif has == false and os.clock() >= state.nextSend then
+			elseif os.clock() >= state.nextSend then
 				state.tries += 1
 				-- keeps trying, but slows down if the game keeps refusing
-				state.nextSend = os.clock() + (state.tries < FAST_TRIES and CHECK_EVERY or SLOW_EVERY) - 0.5
+				state.nextSend = os.clock() + (state.tries < FAST_TRIES and RESEND_EVERY or SLOW_EVERY)
 				enqueue(OUT_PREFIX .. "enlighten" .. SEPARATOR .. cmdName(p))
 			end
 		end
