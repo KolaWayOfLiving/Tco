@@ -736,7 +736,7 @@ local lockBtn = button({
 }, inner)
 
 -- tabs
-local TAB_NAMES = {"Logs", "Relay", "Tap", "Custom"}
+local TAB_NAMES = {"Main", "Logs", "Relay", "Tap", "Custom"}
 local tabBar = make("Frame", {
 	Size = UDim2.new(1, 0, 0, 28),
 	Position = UDim2.fromOffset(0, 32),
@@ -2219,7 +2219,57 @@ do
 	subTabs(pages.Relay, "Relay", "Cmd words", cmdsPage)
 end
 
-showTab("Logs")
+---------------------------------------------------------------------
+-- MAIN TAB: your profile and the server's age
+---------------------------------------------------------------------
+do
+	local page = make("ScrollingFrame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	}, pages.Main)
+
+	local avatar = make("ImageLabel", {
+		Size = UDim2.fromOffset(72, 72),
+		Position = UDim2.fromOffset(6, 6),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.88,
+		Image = "rbxthumb://type=AvatarHeadShot&id=" .. lp.UserId .. "&w=150&h=150",
+	}, page)
+	round(avatar, 36)
+
+	local function line(text, y, x, size, color, font)
+		return textLabel({
+			Text = text,
+			Size = UDim2.new(1, -x - 8, 0, 18),
+			Position = UDim2.fromOffset(x, y),
+			TextSize = size,
+			TextColor3 = color,
+			Font = font or Enum.Font.Gotham,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}, page)
+	end
+
+	line("Welcome, " .. lp.DisplayName .. "! 👋", 12, 88, 15, WHITE, Enum.Font.GothamBold)
+	line("@" .. lp.Name, 34, 88, 12, C.muted)
+	line("User ID: " .. lp.UserId, 52, 88, 12, C.muted)
+	line("Account age: " .. lp.AccountAge .. " days", 88, 8, 12, WHITE)
+	local serverAge = line("", 110, 8, 12, WHITE)
+
+	task.spawn(function()
+		while gui.Parent do
+			local t = math.floor(workspace.DistributedGameTime)
+			serverAge.Text = string.format("Server age: %dd %02dh %02dm %02ds",
+				t // 86400, t // 3600 % 24, t // 60 % 60, t % 60)
+			task.wait(1)
+		end
+	end)
+end
+
+showTab("Main")
 
 if DEBUG then
 	print("[AdminPanel] ready. Tap the GIF button on the left.")
