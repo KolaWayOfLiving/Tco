@@ -281,7 +281,7 @@ local UNPUNISH = {"unblind", "unfreeze", "unmute", "tospawn"}
 local MAX_LOOP_TIMES = 50
 
 local custom = {}
-local customOn = {punish = true, loop = true} -- chat triggers, switched in the Custom tab
+local customOn = {punish = true, loop = true, execute = true, ghost = true, dj = true} -- chat triggers, switched in the Custom tab
 local loops = {} -- [sender userId] = token of the running loop
 
 -- same rules for normal relay and looped commands; returns the text to send or nil
@@ -322,6 +322,30 @@ do
 	end
 	custom.relieve = custom.unpunish
 	custom.relieved = custom.unpunish
+
+	function custom.execute(sender, args)
+		local target = resolveTarget(sender, args[2])
+		if not target then
+			return false
+		end
+		enqueue(OUT_PREFIX .. "freeze" .. SEPARATOR .. target)
+		enqueue(OUT_PREFIX .. "bring" .. SEPARATOR .. target)
+		enqueue(OUT_PREFIX .. "gear" .. SEPARATOR .. cmdName(sender) .. SEPARATOR .. "94794847")
+		return true
+	end
+
+	function custom.ghost(sender, args)
+		return sendAll(sender, {"invisible", "mute", "fly", "noclip"}, args[2])
+	end
+
+	function custom.dj(sender, args)
+		local target = resolveTarget(sender, args[2])
+		if not target then
+			return false
+		end
+		enqueue(OUT_PREFIX .. "gear" .. SEPARATOR .. target .. SEPARATOR .. "193769809")
+		return true
+	end
 
 	-- loop <cmd> <target> [amount] <times> <speed>
 	function custom.loop(sender, args)
@@ -395,6 +419,9 @@ local CUSTOM_WORDS = {
 	unpunish = {[2] = true},
 	relieve = {[2] = true},
 	relieved = {[2] = true},
+	execute = {[2] = true},
+	ghost = {[2] = true},
+	dj = {[2] = true},
 	loop = {[5] = true, [6] = true},
 	unloop = {[1] = true},
 }
@@ -1259,6 +1286,9 @@ local function onChat(name, text)
 	local stamp = '<font color="#9aa8ff">' .. os.date("%H:%M") .. "</font> <b>" .. esc(name) .. "</b>: "
 
 	if text:sub(1, 1) == ";" then
+		if name == lp.Name then
+			return -- your own silent commands stay out of the logs
+		end
 		record(cmdScroll, name, stamp .. '<font color="#ffd479">' .. esc(text) .. "</font>", text)
 		if not (isOpen and currentTab == "Logs") then
 			unread = true
@@ -2157,6 +2187,17 @@ do
 		return custom.unpunish(lp, {"unpunish", punishTarget.Text})
 	end)
 
+	local function simple(key, title, info)
+		local panel = section(key, title, key, info)
+		local target = box("target (username or display name)", panel)
+		act("Run " .. key, C.accent, panel, function()
+			return not containsBanned({key, target.Text}) and custom[key](lp, {key, target.Text})
+		end)
+	end
+	simple("execute", "Execute cmd", 'Chat: "execute james" = freeze and bring james, then gives you gear 94794847.')
+	simple("ghost", "Ghost cmd", 'Chat: "ghost james" = invisible, mute, fly and noclip on james.')
+	simple("dj", "DJ cmd", 'Chat: "dj james" = gives james gear 193769809.')
+
 	local loopPanel = section("loop", "Loop cmd", "loop",
 		'Chat: "loop boombox james 7 1.2" = command, target, times (max ' .. MAX_LOOP_TIMES .. '), speed per second (0-10, 0 = normal delay). "unloop" stops it, even when OFF.')
 	local loopCmd = box("loop command (e.g. boombox)", loopPanel)
@@ -2232,16 +2273,24 @@ do
 		AutomaticCanvasSize = Enum.AutomaticSize.Y,
 	}, pages.Main)
 
+	local banner = make("Frame", {
+		Size = UDim2.new(1, -8, 0, 80),
+		Position = UDim2.fromOffset(2, 2),
+		BackgroundColor3 = Color3.fromRGB(45, 45, 52), -- light black
+		BorderSizePixel = 0,
+	}, page)
+	round(banner, 14)
+
 	local avatar = make("ImageLabel", {
 		Size = UDim2.fromOffset(72, 72),
-		Position = UDim2.fromOffset(6, 6),
+		Position = UDim2.fromOffset(4, 4),
 		BackgroundColor3 = WHITE,
 		BackgroundTransparency = 0.88,
 		Image = "rbxthumb://type=AvatarHeadShot&id=" .. lp.UserId .. "&w=150&h=150",
-	}, page)
+	}, banner)
 	round(avatar, 36)
 
-	local function line(text, y, x, size, color, font)
+	local function line(text, y, x, size, color, font, parent)
 		return textLabel({
 			Text = text,
 			Size = UDim2.new(1, -x - 8, 0, 18),
@@ -2250,11 +2299,11 @@ do
 			TextColor3 = color,
 			Font = font or Enum.Font.Gotham,
 			TextTruncate = Enum.TextTruncate.AtEnd,
-		}, page)
+		}, parent or page)
 	end
 
-	local greeting = line("", 20, 88, 15, WHITE, Enum.Font.Code)
-	line("@" .. lp.Name, 44, 88, 12, C.muted)
+	local greeting = line("", 18, 86, 15, WHITE, Enum.Font.Code, banner)
+	line("@" .. lp.Name, 42, 86, 12, C.muted, nil, banner)
 	local serverAge = line("", 90, 8, 12, WHITE)
 
 	-- "decoding" greeting: random symbols that settle into the real letters, left to right
@@ -2301,7 +2350,7 @@ do
 	task.spawn(function()
 		while gui.Parent do
 			local t = math.floor(workspace.DistributedGameTime)
-			serverAge.Text = string.format("Server age: %dd %02dh %02dm %02ds",
+			serverAge.Text = string.format("Run time: %dd %02dh %02dm %02ds",
 				t // 86400, t // 3600 % 24, t // 60 % 60, t % 60)
 			task.wait(1)
 		end
