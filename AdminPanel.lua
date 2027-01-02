@@ -2253,11 +2253,50 @@ do
 		}, page)
 	end
 
-	line("Welcome, " .. lp.DisplayName .. "! 👋", 12, 88, 15, WHITE, Enum.Font.GothamBold)
-	line("@" .. lp.Name, 34, 88, 12, C.muted)
-	line("User ID: " .. lp.UserId, 52, 88, 12, C.muted)
-	line("Account age: " .. lp.AccountAge .. " days", 88, 8, 12, WHITE)
-	local serverAge = line("", 110, 8, 12, WHITE)
+	local greeting = line("", 20, 88, 15, WHITE, Enum.Font.Code)
+	line("@" .. lp.Name, 44, 88, 12, C.muted)
+	local serverAge = line("", 90, 8, 12, WHITE)
+
+	-- "decoding" greeting: random symbols that settle into the real letters, left to right
+	local GLYPHS = "!#$%&*+=?@<>/0123456789ABCDEFXYZ"
+	local chars = {}
+	for _, code in utf8.codes("Hello there 👋 " .. lp.DisplayName) do
+		table.insert(chars, utf8.char(code))
+	end
+
+	local run = 0
+	local function decode()
+		run += 1
+		local mine = run
+		task.spawn(function()
+			for step = 0, #chars * 2 do
+				if run ~= mine then
+					return
+				end
+				local out = {}
+				for i, c in chars do
+					if i <= step // 2 or c == " " then
+						out[i] = c
+					else
+						local n = math.random(#GLYPHS)
+						out[i] = GLYPHS:sub(n, n)
+					end
+				end
+				greeting.Text = table.concat(out)
+				task.wait(0.04)
+			end
+		end)
+	end
+
+	-- replay each time the Main tab is shown
+	local function onShown()
+		if win.Visible and pages.Main.Visible then
+			decode()
+		end
+	end
+	pages.Main:GetPropertyChangedSignal("Visible"):Connect(onShown)
+	win:GetPropertyChangedSignal("Visible"):Connect(onShown)
+	decode()
 
 	task.spawn(function()
 		while gui.Parent do
